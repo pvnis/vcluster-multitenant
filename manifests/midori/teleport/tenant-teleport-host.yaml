@@ -8,9 +8,11 @@
 # reverse tunnel; its kubeconfig (Secret TENANT-teleport-kubeconfig) is
 # built by the controller from the vCluster's impersonator-SA token.
 
-# Least-privilege Teleport role: callers are mapped to k8s group
-# teleport:TENANT-runner and confined to this tenant's kube_cluster (label
-# midori/tenant=TENANT) and its `default` namespace.
+# Teleport role: callers are mapped to k8s group teleport:TENANT-runner and
+# confined to this tenant's kube_cluster (label midori/tenant=TENANT). Within it
+# they may work in ANY namespace and create their own namespaces; the resource
+# TYPES they can touch are bounded by the in-vCluster TENANT-runner ClusterRole
+# (NO Secrets, NO RBAC/nodes). See tenant-teleport-vcluster.yaml.
 apiVersion: resources.teleport.dev/v1
 kind: TeleportRoleV7
 metadata:
@@ -22,8 +24,16 @@ spec:
       midori/tenant: ["TENANT"]
     kubernetes_groups: ["teleport:TENANT-runner"]
     kubernetes_resources:
+      # Namespaced resources in ANY namespace (TYPES bounded by the in-vCluster
+      # TENANT-runner ClusterRole -- NO Secrets).
       - kind: '*'
-        namespace: default
+        namespace: '*'
+        name: '*'
+        verbs: ['*']
+      # Cluster-scoped namespaces: v7 uses the singular Teleport kind name and
+      # no api_group (api_group '*' is v8-only). Lets the agent create/manage
+      # its own namespaces.
+      - kind: namespace
         name: '*'
         verbs: ['*']
   options:

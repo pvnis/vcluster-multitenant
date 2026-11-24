@@ -1,9 +1,10 @@
 # Applied INSIDE a tenant's vCluster by the controller's Teleport component when
 # spec.access.teleport is true. The Teleport agent authenticates to the vCluster
 # as the `teleport` SA — which can ONLY impersonate — and impersonates the
-# caller's group; `TENANT-runner` is the least-privilege Role that group is bound
-# to (workloads in `default`: Pods/Jobs/Deployments/logs/exec — NO Secrets, NO
-# cluster scope, NO other namespaces). TENANT is substituted by the controller.
+# caller's group; `TENANT-runner` is the ClusterRole that group is bound to:
+# workloads (Pods/Jobs/Deployments/logs/exec) in ANY namespace, plus creating and
+# managing namespaces — but still NO Secrets and NO RBAC/nodes. TENANT is
+# substituted by the controller.
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: teleport, namespace: kube-system }
@@ -36,15 +37,20 @@ metadata:
 type: kubernetes.io/service-account-token
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: { name: TENANT-runner, namespace: default }
+kind: ClusterRole
+metadata: { name: TENANT-runner }
 rules:
+# Namespace lifecycle (cluster-scoped) so the agent can carve its own namespaces.
+- apiGroups: [""]
+  resources: [namespaces]
+  verbs: [get, list, watch, create, delete]
+# Workloads across ALL namespaces. Secrets are deliberately omitted.
 - apiGroups: ["", "batch", "apps"]
   resources: [pods, pods/log, pods/exec, jobs, configmaps, deployments, replicasets, services, events]
   verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata: { name: TENANT-runner, namespace: default }
-roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: TENANT-runner }
+kind: ClusterRoleBinding
+metadata: { name: TENANT-runner }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: TENANT-runner }
 subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: Group, name: "teleport:TENANT-runner" }]
