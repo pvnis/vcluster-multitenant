@@ -91,6 +91,14 @@ onboarding:
   # ca_pins: ["sha256:2de90ec508c758b13ac81cffbb508ba3812fc7188219a2219e1ba581fb6b670f"]
 storage: { type: directory, path: /home/<user>/.tbot }
 proxy_server: teleport.midori.phoenix.tyo:443
+# Offline tolerance vs exposure (see "Surviving outages" in Gotchas). Defaults
+# are short (certificate_ttl ~60m, renewal_interval ~20m): secure, but if the
+# agent is offline LONGER than certificate_ttl its stored identity expires and
+# it must re-join with a fresh token. Raise certificate_ttl to ride out longer
+# outages, up to the role ceiling (max_session_ttl = 90d). Tradeoff: a stolen
+# ~/.tbot cert stays valid for that long. Uncomment and tune per agent:
+# certificate_ttl: 24h
+# renewal_interval: 6h
 outputs:
   - type: kubernetes
     destination: { type: directory, path: /home/<user>/.tbot/kube }
@@ -221,6 +229,13 @@ Over-quota pods are rejected at admission; a pod that can't be scheduled yet sta
 - **Token** — 1-hour default TTL and single-use; only needed for the *first* join,
   after which `~/.tbot` holds a self-renewing identity. Re-mint with
   `tctl bots instances add <agent-name>`.
+- **Surviving outages = `certificate_ttl`, not the role TTL.** The role's
+  `max_session_ttl` (90d) is only the *ceiling*. A running `tbot` survives an
+  outage only as long as its last cert's `certificate_ttl` (default ~60m); past
+  that the stored identity expires and it must re-join with a fresh token. Raise
+  `certificate_ttl` (≤ 90d) in the config above to tolerate longer outages — at
+  the cost of a longer-lived credential sitting in `~/.tbot`. Verified
+  2026-12-03 that the 90d ceiling is honored (not clamped to 30h) for bot certs.
 - **Daemon, not one-shot** — `tbot start` keeps running; `--oneshot` doesn't renew.
 - **Co-location** — the kube output's kubeconfig is `kubeconfig.yaml` and is
   exec-plugin based, so the `tbot` binary must be reachable where `kubectl` runs.
