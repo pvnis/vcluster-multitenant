@@ -37,7 +37,19 @@ spec:
         name: '*'
         verbs: ['*']
   options:
-    max_session_ttl: 8h0m0s
+    # 90 days (2160h). This is the CEILING on cert TTL for this tenant's agents.
+    # VERIFIED 2026-12-03: `tctl auth sign --user=bot-<t>-* --ttl=2160h` yields a
+    # full 90-day cert -- NOT clamped. (The classic 30h ceiling applies to
+    # interactive user certs, not Machine-ID/bot certs, which honor the role's
+    # max_session_ttl here.)
+    # NOTE this is only the ceiling: a running tbot gets the TTL IT requests (its
+    # certificate_ttl), bounded by this. To actually survive a long outage and
+    # resume on its stored ~/.tbot identity without an operator re-mint, the
+    # agent's tbot config must also set a long certificate_ttl. Security: a
+    # 90-day renewable identity is a long exposure window if ~/.tbot is stolen
+    # (generation-counter theft detection still applies); prefer a delegated join
+    # method over long static tokens.
+    max_session_ttl: 2160h0m0s
 ---
 # Join token using the KUBERNETES join method: the agent proves its identity with
 # its own in-cluster ServiceAccount JWT — no shared secret to mint, store or leak.
