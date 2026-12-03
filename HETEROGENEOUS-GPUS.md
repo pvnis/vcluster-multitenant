@@ -139,8 +139,15 @@ then a cost minimisation that uses measured profiles.
   HexGen-2 do this, as do NVIDIA Dynamo, llm-d P/D and the
   [Spheron post](https://www.spheron.network/blog/heterogeneous-gpu-inference-cost-optimization/).
   It is the biggest saving in the literature, but it moves the KV cache between
-  cards and needs RDMA-class networking. We have PCIe cards, no RDMA and gVisor
-  sandboxes, so it is **out of scope** here.
+  cards and needs RDMA-class networking. The hardware is actually present —
+  nv-0/nv-1 carry Mellanox ConnectX-6 VFs (SR-IOV `mlx5`, RoCE) — and gVisor
+  **does** proxy RDMA (`rdmaproxy`, already compiled into our runsc build; the
+  nodes already report `rdma system` = `netns shared`). What is missing is the
+  guest RDMA stack (`mlx5_ib`/`ib_uverbs` are not even installed, so there is no
+  `/dev/infiniband` verbs device), `rdmaproxy=true` in the runsc config, and
+  SR-IOV/RDMA CNI plumbing to pass the device into pods. So it is **out of scope
+  for now** as an unbuilt integration — not a hardware or sandbox limitation.
+  (Verified on nv-0/nv-1, 2026-12-03.)
   Helix and ThunderServe split a model's layers across GPU types, which does not
   match our one-replica-per-pod deployment.
 
@@ -485,5 +492,7 @@ None of this blocks the design.
 6. When the fleet cannot serve all demand, whose is cut: by tenant priority, by
    model, or uniformly as Coral does?
 7. Is prefill/decode disaggregation, or Coral-style pipelines across card types,
-   ever on the table? It would need RDMA and a
-   KV-transfer path that works with gVisor.
+   ever on the table? The RDMA path is half-built: the ConnectX-6 VFs and
+   gVisor's `rdmaproxy` are in place, but the guest `mlx5_ib` driver, the runsc
+   `rdmaproxy=true` config and SR-IOV/RDMA CNI plumbing are not (see the
+   P/D-disaggregation note above).
