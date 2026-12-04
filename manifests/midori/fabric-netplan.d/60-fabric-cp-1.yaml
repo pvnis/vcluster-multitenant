@@ -7,7 +7,22 @@ network:
   ethernets:
     enp5s0: { dhcp4: no, dhcp6: no, accept-ra: no, mtu: 9000 }   # trunk parent, no IP
   vlans:
-    enp5s0.106: { id: 106, link: enp5s0, mtu: 9000, dhcp4: no, addresses: [10.100.0.101/24] }   # midori-bgp (BGP+VIPs)
+    enp5s0.106:                                                                                     # midori-bgp (BGP + external LB VIPs)
+      id: 106
+      link: enp5s0
+      mtu: 9000
+      dhcp4: no
+      addresses: [10.100.0.101/24]
+      # VIP return-path (symmetric routing): a 119.15.113.128/26 LB VIP can land
+      # on ANY node (Cilium BGP peers router0 from every node), and the reply is
+      # sourced FROM the VIP -- it must egress the BGP uplink (router0 10.100.0.1)
+      # via table 106, not the main default route out ens3 (which blackholes it).
+      # Persisted here so it survives reboots -- this was previously applied by
+      # hand at runtime and had drifted off cp-1 and nv-1 (verified 2026-12-04).
+      routes:
+        - { to: default, via: 10.100.0.1, table: 106 }
+      routing-policy:
+        - { from: 119.15.113.128/26, table: 106, priority: 1000 }
     enp5s0.107: { id: 107, link: enp5s0, mtu: 9000, dhcp4: no, addresses: [10.100.1.101/24] }   # midori-internal (idle)
     enp5s0.108:                                                                                     # midori-storage → CephFS
       id: 108
