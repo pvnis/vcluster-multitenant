@@ -12,8 +12,12 @@
 # (table 106 + ip rule), persisted below so it survives reboots.
 # Re-run this after any iface change to refresh the files.
 #   bash gen-fabric-netplan.sh
-#   # on each node: sudo cp fabric-netplan.d/60-fabric-<node>.yaml /etc/netplan/60-fabric.yaml
-#   #               sudo chmod 600 … ; sudo netplan try ; sudo netplan apply
+#   # on each node, install under the SAME per-node name it already uses
+#   # (verified 2026-12-04: live is /etc/netplan/60-fabric-<node>.yaml, NOT 60-fabric.yaml):
+#   # sudo cp fabric-netplan.d/60-fabric-<node>.yaml /etc/netplan/60-fabric-<node>.yaml
+#   # sudo chmod 600 … ; sudo netplan generate ; sudo netplan try ; sudo netplan apply
+#   # EXCEPTION cp-0: its live file is /etc/netplan/60-fabric.yaml, hand-edited (3102 B
+#   # with extra content) -- MERGE the routing-policy/table block by hand, do NOT overwrite.
 set -eu
 OUT="$(dirname "$0")/fabric-netplan.d"; mkdir -p "$OUT"
 
