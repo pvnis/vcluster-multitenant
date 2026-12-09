@@ -1,0 +1,48 @@
+# Cross-node ADR-0001 isolation test. Victim tenant-b server on nv-0; both
+# clients on nv-1 so the peer-tenant resolution crosses the agent<->agent HTTP
+# path. Same-tenant (b-cli) must succeed; cross-tenant (a-cli) must be refused
+# at modify_qp->RTR after the nv-0 agent forwards the query to nv-1's agent.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: xnode-b-srv
+  annotations: { dev.gvisor.rdma.tenant: "tenant-b" }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-0 }
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: xnode-b-cli
+  annotations: { dev.gvisor.rdma.tenant: "tenant-b" }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-1 }
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: xnode-a-cli
+  annotations: { dev.gvisor.rdma.tenant: "tenant-a" }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-1 }
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }

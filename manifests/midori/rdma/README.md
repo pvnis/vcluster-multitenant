@@ -183,15 +183,15 @@ kubectl get nodes -o json | jq '.items[] | {name:.metadata.name, gids:.metadata.
 ```
 
 **5. Stamp the sandbox's tenant (platform-asserted, NOT tenant-settable).**
-`rdmaproxy` reads the OCI annotation `dev.gvisor.rdma/tenant` at boot; containerd
+`rdmaproxy` reads the OCI annotation `dev.gvisor.rdma.tenant` at boot; containerd
 propagates a **pod annotation** of the same key into the runsc OCI spec. Add it to
 every RDMA pod spec (the platform controller sets this — a tenant must not be able
 to write it):
 ```yaml
 metadata:
   annotations:
-    dev.gvisor.rdma/tenant: "tenant-aisware"   # the owning tenant's id
-    # dev.gvisor.rdma/registry-socket defaults to /run/rdmaproxy/agent.sock
+    dev.gvisor.rdma.tenant: "tenant-aisware"   # the owning tenant's id
+    # dev.gvisor.rdma.registry-socket defaults to /run/rdmaproxy/agent.sock
 ```
 With **no** annotation the proxy runs single-tenant passthrough (the Phase 3
 behaviour) — so Phase 3 pods are unaffected; isolation activates only once the

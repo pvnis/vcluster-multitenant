@@ -1,6 +1,6 @@
 # ADR-0001: RDMA tenant isolation via gVisor rdmaproxy control-path admission
 
-**Status:** Proposed
+**Status:** Proposed — **data path + tenant isolation VALIDATED LIVE 2026-12-09** (see *Validation*)
 **Date:** 2026-12-09
 **Deciders:** midori platform owners (RDMA/gVisor), security sign-off
 **Scope:** Use case 1 only — RDMA *within* a single tenant's trust domain (distributed
@@ -260,9 +260,50 @@ target architecture; it does not commit a delivery date.
 - Performance isolation (per-tenant QP/bandwidth QoS on the shared VF) is unaddressed here
   and needs its own treatment.
 
+## Validation (2026-12-09, live on midori nv-0 / nv-1, ConnectX-6 RoCEv2 VFs)
+
+The full RDMA verbs path now works end-to-end under gVisor rdmaproxy, and the ADR-0001
+connection-setup admission is **proven live** — not just unit-tested.
+
+**Data path:** `ibv_devinfo` → `alloc_pd` → `reg_mr` (guest-VA→host-VA translation) →
+`create_cq`/`create_qp` (UHW translation + forced-static-UAR) → `modify_qp` (INIT→RTR→RTS)
+→ `ibv_rc_pingpong` all succeed, same-node and cross-node (nv-0↔nv-1), including in a sandbox
+that also holds a GPU slice.
+
+**Isolation (adversarial test):** tenant identity set via the OCI annotation
+`dev.gvisor.rdma.tenant`; node-agent DaemonSet live on both nodes. Pods sharing the one VF/GID:
+
+| Client | Server | Resolution path | `modify_qp`→RTR |
+|---|---|---|---|
+| tenant-B | tenant-B (same node) | local QPN→tenant table, **match** | **admitted** ✅ |
+| tenant-A | tenant-B (same node) | local table, **mismatch** | **refused (EPERM)** ⛔ |
+| tenant-B (nv-1) | tenant-B (nv-0) | agent↔agent forward, **match** | **admitted** ✅ |
+| tenant-A (nv-1) | tenant-B (nv-0) | agent↔agent forward, **mismatch** | **refused (EPERM)** ⛔ |
+
+Same VF, same GID, same server QP pool — only the client's tenant varies — so the refusal is
+genuine tenant discrimination, not a blanket failure (the same-tenant control succeeds). An
+adversarial tenant therefore cannot establish a cross-tenant RC connection, and so cannot read
+the victim's memory or disrupt its connection (the HCA only ever wires a QP to the peer fixed at
+RTR, which is exactly where admission denies).
+
+**Two platform-integration gaps the live test caught (both invisible to unit tests):**
+- The tenant annotation was being **dropped by CRI**: containerd matches a runtime handler's
+  `pod_annotations` allowlist with `filepath.Match`, whose `*` does not cross `/`. The original
+  key `dev.gvisor.rdma/tenant` did not match the cluster's `dev.gvisor.*` allowlist (which nvproxy's
+  dot-form `dev.gvisor.flag.*` keys do), so it never reached the sandbox and isolation sat inert in
+  passthrough. Fixed by using the dot-form key `dev.gvisor.rdma.tenant` (+ `…registry-socket`).
+- The sentry **could not reach the node-agent socket** after `pivot_root`: the registry client's
+  host-side `connect()` on a filesystem path finds nothing inside the sandbox chroot, so every
+  register/query silently `ENOENT`'d and the policy fail-closed *all* RDMA (same-tenant included).
+  Fixed by bind-mounting the agent socket (read-only) into the sandbox chroot before `pivot_root`
+  for annotated pods (`rdmaRegistrySocketUpdateChroot` in `runsc/cmd/chroot.go`), mirroring how the
+  RDMA sysfs topology is already staged; a missing socket now fails the sandbox loudly.
+
 ## Action Items
 
-0. [~] **GATING: the gVisor verbs device proxy.** Slices 1 and 2 are BUILT (gVisor fork
+0. [x] **GATING: the gVisor verbs device proxy.** — **DONE / validated live** (see *Validation*).
+   Original note retained below for history.
+0b. [~] **GATING: the gVisor verbs device proxy.** Slices 1 and 2 are BUILT (gVisor fork
    branch `feat/rdma-verbs-proxy`; slice 1 `288b3fed6`, slice 2 `26aa98b4c`). Slice 1:
    host-fd device proxy, generic `RDMA_VERBS_IOCTL` marshaller, doorbell/BAR mmap
    passthrough, policy hooks. Slice 2: the legacy `write()` path incl. `modify_qp`
@@ -284,9 +325,9 @@ target architecture; it does not commit a delivery date.
    - [x] MR caps: per-sandbox count cap implemented (total-bytes cap + destroy-decrement still TODO).
    - [x] mmap handler maps only the calling QP's doorbell/buffers (identity passthrough of the host fd).
 2. [~] **Per-node agent + sandbox tenant identity** — BUILT; remaining is deploy + hardware. Parts:
-   - [x] (a) **Sandbox tenant identity** via platform-set OCI annotation `dev.gvisor.rdma/tenant`, read by rdmaproxy at boot (`runsc/specutils`, `boot/vfs.go` → `Policy.SetRegistry`). Platform-asserted (absent ⇒ single-tenant passthrough). Commit `8202e3ff0`.
+   - [x] (a) **Sandbox tenant identity** via platform-set OCI annotation `dev.gvisor.rdma.tenant`, read by rdmaproxy at boot (`runsc/specutils`, `boot/vfs.go` → `Policy.SetRegistry`). Platform-asserted (absent ⇒ single-tenant passthrough). Commit `8202e3ff0`.
    - [x] (b) rdmaproxy **registers `QPN→tenant` on `create_qp`** over a **host-local Unix socket** (binary protocol in `registry.go`; seccomp scoped to AF_UNIX socket/connect/read/close). Reads the QPN via the output-attr marshaller fix (`f188a0b4f`). Deregistration on destroy left as hygiene (needs handle→QPN map; overwrite-on-create + agent teardown-drop keep it correct).
-   - [x] (c) **Node-agent DaemonSet** (`manifests/midori/rdma/agent`, commit `078ff78`): in-memory `QPN→tenant`; reads VF GID from sysfs and publishes `node→GID` as a `Node` annotation (stdlib REST, polled); **agent↔agent `/resolve`** (bearer token + NetworkPolicy; mTLS is the hardening) answering `(dgid, QPN)→tenant`, fail-closed. Unit-tested; **not yet run on a live cluster** (needs image build/push + node labels + node steps).
+   - [x] (c) **Node-agent DaemonSet** (`manifests/midori/rdma/agent`, commit `078ff78`): in-memory `QPN→tenant`; reads VF GID from sysfs and publishes `node→GID` as a `Node` annotation (stdlib REST, polled); **agent↔agent `/resolve`** (bearer token + NetworkPolicy; mTLS is the hardening) answering `(dgid, QPN)→tenant`, fail-closed. Unit-tested and **now running live on nv-0/nv-1** (image built/pushed, nodes labelled), exercised by the adversarial test above through both the same-node local-table path and the cross-node agent↔agent `/resolve` path.
    - [x] (d) `policy.checkModifyQP` repointed to the peer-tenant query, enforced on initiator and acceptor (`8202e3ff0`).
    See *Peer-tenant resolution* for the chosen mechanism and alternatives. **Remaining: deploy the agent + hardware validation; FD-attribute translation and extended-write() commands for full verb coverage.**
 3. [ ] **Completeness review** — enumerate the uverbs ioctl + mmap surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.

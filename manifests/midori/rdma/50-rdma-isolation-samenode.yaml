@@ -1,0 +1,48 @@
+# Adversarial RDMA isolation test (ADR-0001). Three gVisor pods on nv-0, each
+# platform-asserted into a tenant via dev.gvisor.rdma.tenant. The node agent
+# (DaemonSet) resolves peer QPN->tenant; rdmaproxy refuses a cross-tenant
+# modify_qp->RTR (EPERM, fail-closed).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rdma-tenant-b-srv
+  annotations: { dev.gvisor.rdma.tenant: "tenant-b" }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-0 }
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rdma-tenant-a-cli
+  annotations: { dev.gvisor.rdma.tenant: "tenant-a" }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-0 }
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rdma-tenant-b-cli
+  annotations: { dev.gvisor.rdma.tenant: "tenant-b" }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-0 }
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }

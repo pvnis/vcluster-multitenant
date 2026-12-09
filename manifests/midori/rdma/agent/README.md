@@ -43,7 +43,7 @@ kubectl apply -f k8s/rbac.yaml -f k8s/daemonset.yaml -f k8s/networkpolicy.yaml
 ```
 
 Then the sandbox side activates by setting the platform annotation
-`dev.gvisor.rdma/tenant=<tenant-id>` on the pod (read by `runsc` boot), with the
+`dev.gvisor.rdma.tenant=<tenant-id>` on the pod (read by `runsc` boot), with the
 agent socket at the default `/run/rdmaproxy/agent.sock`.
 
 ## Configuration (env)

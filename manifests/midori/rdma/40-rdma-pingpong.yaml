@@ -1,0 +1,44 @@
+# Cross-node RC connection proof via ibv_rc_pingpong (libibverbs), GPU-free.
+# Two gVisor sandboxes, pinned nv-0 / nv-1, each with the shared RDMA VF. They sit
+# idle (sleep); the operator runs the pingpong server in one and client in the
+# other. This exercises the full verbs path through rdmaproxy: create PD/CQ/MR/QP,
+# modify_qp INIT->RTR->RTS, post_send/recv, over cross-node RoCEv2 on the
+# ConnectX-6 VFs (10.100.0.110 <-> 10.100.0.111, VLAN 106).
+#
+# No dev.gvisor.rdma.tenant annotation here => single-tenant passthrough: this is
+# the CONNECTIVITY test. The isolation manifests (41/42) add the annotation.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rdma-pp-nv0
+  namespace: default
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/hostname: midori-nv-0
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources:
+        limits:
+          rdma/hca_shared: 1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rdma-pp-nv1
+  namespace: default
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/hostname: midori-nv-1
+  containers:
+    - name: ibv
+      image: registry.midori/ibv-test:latest
+      command: ["sleep", "infinity"]
+      resources:
+        limits:
+          rdma/hca_shared: 1
