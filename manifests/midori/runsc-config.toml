@@ -5,6 +5,14 @@
 log_level = "info"
 [runsc_config]
   nvproxy = "true"
+  # gVisor rdmaproxy: proxy the RDMA_VERBS_IOCTL interface on /dev/infiniband/uverbs*
+  # into the sandbox (libibverbs/NCCL run unmodified). Gated on the uverbs device
+  # appearing in the container's OCI spec, so it is inert for pods that do not
+  # request an RDMA device -- existing GPU/tenant sandboxes are unaffected. The
+  # shim reads this file at container-create, so enabling it needs no restart and
+  # only applies to newly-created sandboxes. Host prereqs (nv-0/nv-1, 2026-12-09):
+  # mlx5_ib loaded + rdma-core installed + `rdma link` ACTIVE. See rdma/README.md.
+  rdmaproxy = "true"
   # 610.43.02 is in nvproxy's table but unsupported; without this every GPU
   # sandbox refuses to start.
   nvproxy-allow-unsupported-driver = "true"

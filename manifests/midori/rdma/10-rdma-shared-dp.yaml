@@ -1,0 +1,83 @@
+# Mellanox k8s-rdma-shared-dev-plugin: advertises the ConnectX-6 VF's RDMA device
+# as the k8s resource `rdma/hca_shared` and, for any container that requests it,
+# injects the host /dev/infiniband/uverbs* + rdma_cm device nodes into the OCI
+# spec. That injection is exactly what trips gVisor's rdmaproxy (which is gated on
+# the uverbs device appearing in the spec). Additive: advertises a new resource,
+# touches no existing workload. Scoped to the RDMA-capable GPU nodes (gpu=on =
+# nv-0/nv-1). Shared mode (rdmaHcaMax high) because the single VF is shared across
+# pods; `rdma system` is already netns=shared so the device is visible in pod netns.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rdma-devices
+  namespace: kube-system
+data:
+  config.json: |
+    {
+      "configList": [
+        {
+          "resourceName": "hca_shared",
+          "rdmaHcaMax": 1000,
+          "selectors": { "ifNames": ["ens7"] }
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rdma-shared-dp
+  namespace: kube-system
+  labels:
+    app: rdma-shared-dp
+spec:
+  selector:
+    matchLabels:
+      app: rdma-shared-dp
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: rdma-shared-dp
+    spec:
+      # RDMA-capable GPU nodes only. amd-0 (gpu=amd) has no ConnectX VF.
+      nodeSelector:
+        gpu: "on"
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: rdma-shared-dp
+          # If ghcr pull is blocked from the nodes, mirror into the in-cluster
+          # registry (registry.midori / 127.0.0.1:30500) and swap this image ref.
+          image: ghcr.io/mellanox/k8s-rdma-shared-dev-plugin:v1.5.3
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: device-plugin
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: plugins-registry
+              mountPath: /var/lib/kubelet/plugins_registry
+            - name: config
+              mountPath: /k8s-rdma-shared-dev-plugin
+            - name: devs
+              mountPath: /dev/
+      volumes:
+        - name: device-plugin
+          hostPath:
+            path: /var/lib/kubelet/device-plugins
+        - name: plugins-registry
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+        - name: config
+          configMap:
+            name: rdma-devices
+            items:
+              - key: config.json
+                path: config.json
+        - name: devs
+          hostPath:
+            path: /dev/

@@ -1,0 +1,31 @@
+# Proof pod: a gVisor (runsc) sandbox that requests the RDMA device and runs the
+# libibverbs tools. If rdmaproxy is working, ibv_devices/ibv_devinfo inside the
+# sandbox report mlx5_0 PORT_ACTIVE -- the verbs ioctls are being proxied to the
+# host device. No GPU requested, so the nvproxy gpu-scheduler fail-closed gate
+# does not apply. Requesting rdma/hca_shared makes the device plugin inject
+# /dev/infiniband/uverbs0 (+ rdma_cm) into the spec, which is what activates
+# rdmaproxy.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gvisor-rdma-test
+  namespace: default
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector:
+    gpu: "on"
+  containers:
+    - name: ibv
+      image: 127.0.0.1:30500/ibv-test:latest   # built from ibv-test.Dockerfile
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          echo "== uname (expect gVisor) =="; uname -a
+          echo "== /dev/infiniband in sandbox =="; ls -l /dev/infiniband 2>&1
+          echo "== ibv_devices =="; ibv_devices 2>&1
+          echo "== ibv_devinfo =="; ibv_devinfo 2>&1
+          echo "== done =="; sleep 1800
+      resources:
+        limits:
+          rdma/hca_shared: 1
