@@ -18,6 +18,21 @@ is ACTIVE on both nodes; device injection into gVisor sandboxes works via the
 `rdma-shared-dev-plugin`. What remains is the *isolation model*: what stops tenant B from
 reading tenant A's memory on a remote node.
 
+> **Prerequisite status — source-verified 2026-12-09 (⚠ blocks everything below).**
+> The `--rdmaproxy` support in our runsc fork is **sysfs-only and explicitly WIP**. The
+> flag's own help reads *"WIP: enable RDMA support…"* and `runsc/config/config.go` states
+> it *"currently gates only the RDMA device sysfs topology; the verbs device proxy that
+> makes it usable is still in development."* The whole fork contains exactly two RDMA
+> commits (sysfs-topology construction + GPU PCI topology), **no verbs-ioctl proxy**, and
+> **zero** uverbs-ioctl handlers across all six local gVisor branches. In other words the
+> sandbox can *discover* the RDMA device via `/sys` but cannot *use* it: `/dev/infiniband/
+> uverbs0` is a raw gofer passthrough node (host 231:192) with no sentry handler, so verbs
+> ioctls return ENOSYS. **RDMA under gVisor here is non-functional today and cannot be made
+> functional by node config or the device plugin — a verbs device proxy must be built
+> first.** This proxy is a prerequisite for *any* gVisor-RDMA, Option A or B alike; the
+> isolation question this ADR decides only becomes live once that proxy exists, and the
+> decision below is therefore about *how the proxy should be built*, not a bolt-on.
+
 Three forces make this hard and specific to RDMA:
 
 1. **RDMA bypasses the two layers midori's tenancy normally rests on.** gVisor isolates
@@ -102,14 +117,15 @@ overkill if the threat model treats tenants as non-hostile for the RDMA fabric.
 
 | Dimension | Assessment |
 |-----------|------------|
-| Complexity | Medium — a policy engine inside rdmaproxy (GID pin, modify_qp rule, QP-type allowlist, MR caps); no new CNI |
-| Cost | No hardware dependency; reuses the one VF + existing VLANs + tenant-netpol |
+| Complexity | **High** — requires *building the verbs device proxy itself* (currently WIP/absent), with the policy engine (GID pin, modify_qp rule, QP-type allowlist, MR caps) designed in from the start; no new CNI |
+| Cost | No hardware dependency; reuses the one VF + existing VLANs + tenant-netpol. But the engineering cost is a substantial gVisor feature, not a config change — see the prerequisite note in Context |
 | Scalability | Good — GID/VLAN per tenant; limited by VLAN/GID allocation, not VFs |
-| Team familiarity | Medium — extends the rdmaproxy work already underway |
+| Team familiarity | Low/Medium — the sysfs scaffolding exists; the verbs proxy does not |
 
-**Pros:** Ships on current hardware; makes finishing rdmaproxy *more* valuable (it becomes
-the policy enforcement point, not a bare port); memory isolation argument is sound given
-the control-path reduction above.
+**Pros:** Ships on current hardware (no SR-IOV/hypervisor dependency); the verbs proxy must
+be built for *any* gVisor-RDMA anyway, so building the policy *into* it is marginal extra
+cost over A, which needs the same proxy **plus** per-tenant VF hardware + CNI; memory
+isolation argument is sound given the control-path reduction above.
 **Cons:** Security reduces to "gVisor unescapable AND rdmaproxy is a complete allowlist" —
 strictly weaker-in-depth than Option A by exactly the gVisor-escape surface; covers memory,
 not performance (shared VF ⇒ NIC-resource contention is a separate QoS problem); correctness
@@ -133,8 +149,15 @@ defers rather than answers the question.
 
 ## Trade-off Analysis
 
-The central trade-off is **hardware boundary (A) vs. software boundary on shared hardware
-(B)**, gated by what we can provision and what threat we accept:
+**Shared prerequisite (applies to A and B):** a gVisor **verbs device proxy** must be built
+either way — without it a sandbox cannot use RDMA at all (Context prerequisite note). So the
+proxy's cost is *not* a differentiator between A and B; it is a precondition for offering
+gVisor-RDMA in any form. What A adds on top is per-tenant VF hardware + an SR-IOV/SF CNI;
+what B adds is the isolation *policy* inside that same proxy. Given the proxy is unavoidable,
+B's marginal cost over "just make RDMA work" is small, whereas A's is the hardware stack.
+
+The central trade-off is then **hardware boundary (A) vs. software boundary on shared
+hardware (B)**, gated by what we can provision and what threat we accept:
 
 - If the bar is **"neighbors may be actively hostile and we still owe a hardware-grade
   guarantee,"** only Option A satisfies it, and it is blocked on getting >1 VF per node (or
@@ -150,20 +173,31 @@ The central trade-off is **hardware boundary (A) vs. software boundary on shared
   introducing a *new* root of trust.
 
 We choose **Option B** for now because it is buildable on current hardware, is coherent
-given the control-path reduction, and turns the in-flight rdmaproxy work into the right
-artifact. We keep **Option A as the migration target** the moment per-tenant VFs/SFs are
-available, and the Option B policy engine (GID-pinning, QP-type allowlist) is reused
-unchanged on top of per-tenant VFs as defense-in-depth.
+given the control-path reduction, and because the verbs proxy it requires must be written
+anyway — so designing the isolation policy into that proxy is the efficient path. We keep
+**Option A as the migration target** the moment per-tenant VFs/SFs are available, and the
+Option B policy engine (GID-pinning, QP-type allowlist) is reused unchanged on top of
+per-tenant VFs as defense-in-depth.
+
+**Caveat on the choice:** Option B's headline cost is now understood to be large — it means
+implementing a gVisor verbs device proxy (an upstream-scale feature), not finishing a
+nearly-done one. That does not change the *direction* (B is still the right how), but it
+makes Option C (defer tenant-facing RDMA; keep it platform-internal) a legitimate
+*sequencing* choice if the verbs-proxy effort can't be funded now. This ADR records the
+target architecture; it does not commit a delivery date.
 
 ## Consequences
 
 **Easier**
-- RDMA ships to tenants on the existing single-VF hardware, no hypervisor dependency.
-- The rdmaproxy device-init work (currently blocked — see `../../manifests/midori/rdma/README.md`
-  "Troubleshooting → Diagnosed") gains a clear, testable set of acceptance criteria beyond
-  "make a device appear."
+- Once the verbs proxy exists, RDMA ships on the existing single-VF hardware with no
+  hypervisor dependency, and the isolation policy is already built into the proxy.
+- The verbs-proxy work gets a clear, testable set of acceptance criteria (the policy below)
+  from day one, rather than being retrofitted after a bare port.
 
 **Harder**
+- The verbs device proxy does not exist yet and must be built — a substantial gVisor
+  feature (verbs-ioctl forwarding + doorbell/BAR mmap handling), on top of the sysfs
+  scaffolding that is already present. This is the real cost and the gating item.
 - rdmaproxy must be an *exhaustive* default-deny allowlist; proving completeness (no
   un-proxied ioctl/mmap reaches the shared device) becomes a security-review obligation.
 - We take an explicit dependency on gVisor sandbox integrity as the RDMA tenant-boundary
@@ -177,14 +211,18 @@ unchanged on top of per-tenant VFs as defense-in-depth.
 
 ## Action Items
 
-1. [ ] **rdmaproxy policy engine** — implement, as a default-deny uverbs-ioctl allowlist:
+0. [ ] **GATING: scope + fund the gVisor verbs device proxy.** It does not exist (sysfs-only,
+   WIP — see Context). Decide whether to build it in-fork or drive it upstream, and whether
+   to gate tenant-facing RDMA on it or ship platform-internal RDMA first (Option C sequencing).
+   Nothing below is reachable until this is funded. Design it with the policy hooks (1) from
+   the start, not as a retrofit.
+1. [ ] **Verbs-proxy policy engine** — build in, as a default-deny uverbs-ioctl allowlist:
    - [ ] GID pinning: force `sgid_index` to the tenant's GID on `get_context`/`modify_qp`/`create_ah`; reject others.
    - [ ] `modify_qp` (RTR) rule: remote GID must be in the tenant's subnet/VLAN.
    - [ ] QP-type gate: reject `IBV_QPT_RAW_PACKET` and `create_flow`; restrict/forbid DC absent per-tenant DC keys; gate `create_ah` destinations for UD.
    - [ ] MR caps: per-sandbox count + total-bytes limit.
    - [ ] mmap handler maps only the calling QP's doorbell/buffers.
-2. [ ] **Tenant→GID/VLAN mapping** — how rdmaproxy learns "my tenant's GID" (pod spec / annotation / device assignment), and VLAN-per-tenant allocation.
-3. [ ] **Finish rdmaproxy device materialization** — the currently-diagnosed gap (flag reaches runsc; sentry doesn't synthesize a proxied uverbs device). Acceptance now includes 1–2 above, not just a working `ibv_devinfo`.
-4. [ ] **Completeness review** — enumerate the uverbs ioctl surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.
-5. [ ] **Document the gVisor-root caveat** in the tenant security model; get security sign-off on Option B as interim.
-6. [ ] **Record Option A migration triggers** (per-tenant VF/SF availability) and keep the policy engine portable to it.
+2. [ ] **Tenant→GID/VLAN mapping** — how the proxy learns "my tenant's GID" (pod spec / annotation / device assignment), and VLAN-per-tenant allocation.
+3. [ ] **Completeness review** — enumerate the uverbs ioctl + mmap surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.
+4. [ ] **Document the gVisor-root caveat** in the tenant security model; get security sign-off on Option B as interim.
+5. [ ] **Record Option A migration triggers** (per-tenant VF/SF availability) and keep the policy engine portable to it.

@@ -168,23 +168,26 @@ the gvisor-rdma-test sandbox's boot log proved:
   gVisor-synthesised proxy device. A passthrough char device has no ioctl
   implementation in the sentry ⇒ `ibv_*` → ENOSYS.
 
-Leading hypothesis: rdmaproxy is meant to **create its own** proxied uverbs
-device in the sentry (registering the verbs-ioctl handlers + sysfs), but here the
-device-plugin injects the raw host device into the OCI spec, which the gofer
-exposes as a plain passthrough node that shadows/bypasses the proxy. Either the
-proxy device-init path isn't wired in this build, or it doesn't claim a
-spec-provided device.
+**CONFIRMED FROM SOURCE 2026-12-09.** The runsc fork's `--rdmaproxy` is sysfs-only
+and explicitly WIP. `runsc/config/flags.go` registers it as *"WIP: enable RDMA
+support…"* and `runsc/config/config.go` says it *"currently gates only the RDMA
+device sysfs topology; the verbs device proxy that makes it usable is still in
+development."* The whole fork has two RDMA commits (sysfs-topology + GPU PCI
+topology) and **no verbs-ioctl proxy** — zero uverbs-ioctl handlers across all six
+local gVisor branches. So the sandbox can *discover* the device via `/sys` but the
+`/dev/infiniband/uverbs0` node is a raw gofer passthrough (host 231:192) with no
+sentry handler ⇒ verbs ioctls ENOSYS. The missing sysfs in our test means the
+deployed binary is at/before the sysfs commit; even with it, verbs would still
+ENOSYS. This is **not a bug and not fixable by node config or the device plugin** —
+the verbs device proxy must be built.
 
-**Next step is a gvisor-fork investigation (runsc build owner), not a node-config
-change.** Questions for that work:
-- Does this runsc build's rdmaproxy actually implement uverbs-device creation +
-  the `RDMA_VERBS_IOCTL` proxy + `/sys/class/infiniband` synthesis, or only carry
-  the flag?
-- How is the uverbs device supposed to be presented to the sentry — does
-  rdmaproxy create it itself (so the device plugin should only gate scheduling,
-  not inject the raw node), or must the spec list it (as we do)?
-- Any second flag/allowlist needed (e.g. an RDMA device allowlist) beyond
-  `--rdmaproxy`?
+**Next step is a gVisor feature build (the verbs device proxy), not a node-config
+change.** The verbs-ioctl forwarding + doorbell/BAR mmap handling in the sentry
+has to be written; the sysfs scaffolding (`pkg/rdma`, `pkg/sentry/fsimpl/sys/
+rdma.go`) is already there to build on. Scope + the tenant-isolation requirements
+for that proxy are in
+[../../docs/gvisor-rdma/ADR-0001-rdmaproxy-tenant-isolation.md](../../docs/gvisor-rdma/ADR-0001-rdmaproxy-tenant-isolation.md)
+(Action Item 0 is the gating fund/scope decision).
 
 What is NOT the problem: host driver (done), device scheduling/injection (works),
 flag plumbing (verified). See [[gvisor-rdma-rdmaproxy]].
