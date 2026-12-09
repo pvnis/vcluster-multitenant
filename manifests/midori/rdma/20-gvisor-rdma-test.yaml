@@ -10,6 +10,10 @@ kind: Pod
 metadata:
   name: gvisor-rdma-test
   namespace: default
+  # NOTE: setting `dev.gvisor.flag.rdmaproxy: "true"` here (per-pod) FAILS the
+  # sandbox with "flag override disabled, use --allow-flag-override" unless
+  # allow-flag-override is enabled in /etc/runsc/config.toml. See README
+  # "Troubleshooting: rdmaproxy not activating".
 spec:
   runtimeClassName: gvisor
   restartPolicy: Never
@@ -17,7 +21,7 @@ spec:
     gpu: "on"
   containers:
     - name: ibv
-      image: 127.0.0.1:30500/ibv-test:latest   # built from ibv-test.Dockerfile
+      image: registry.midori/ibv-test:latest   # built from ibv-test.Dockerfile
       command: ["/bin/sh", "-c"]
       args:
         - |

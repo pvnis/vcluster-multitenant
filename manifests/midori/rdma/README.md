@@ -128,6 +128,51 @@ with `./autogen.sh && ./configure --enable-cuda --with-cuda=/usr/local/cuda` in 
 CUDA devel image, or use the MOFED/DOCA perftest. GPUDirect also needs the
 `nvidia-peermem`/dma-buf path available to the VF — verify on the host first.
 
+## Troubleshooting: rdmaproxy not activating (observed 2026-12-09)
+
+Status after Phases 1-3 on nv-1: host RDMA works, the device plugin **correctly
+injects** `/dev/infiniband/{uverbs0,rdma_cm,umad0,issm0}` into the gVisor sandbox
+(verified), but inside the sandbox `/sys/class/infiniband` is **absent** and
+`ibv_devinfo` returns **"Function not implemented" (ENOSYS)** — i.e. runsc's
+rdmaproxy is not materialising the RDMA device, even though:
+
+- `rdmaproxy = "true"` is set under `[runsc_config]` in `/etc/runsc/config.toml`
+  (same quoting as the working `nvproxy-*` flags), and the sandbox was created
+  after that edit;
+- the `containerd-shim-runsc-v1` binary **does** contain the `rdmaproxy` option
+  (and `allow-flag-override`), so the key is not an unknown-field drop;
+- the host side is fully up (`rdma link` ACTIVE, `ibv_devinfo` = PORT_ACTIVE).
+
+Setting it per-pod instead (`dev.gvisor.flag.rdmaproxy: "true"`) proves the
+annotation path reaches runsc but is refused:
+`error setting flag rdmaproxy="true": flag override disabled, use --allow-flag-override`.
+
+So the flag is understood everywhere; the question is why the config-file value
+doesn't light up the proxy. Two things to try (both are **node-config steps**):
+
+1. **Confirm the flag actually reaches the runsc boot.** Temporarily enable the
+   debug log for one sandbox and read what rdmaproxy does at init:
+   ```sh
+   # in [runsc_config]: debug-log = "/var/log/runsc/%ID%/" and strace=false
+   # recreate the pod, then on the node:
+   grep -riE 'rdma|uverbs|RDMAProxy' /var/log/runsc/<sandbox-id>/ | head
+   #   - if you DON'T see --rdmaproxy in the boot Args, the shim isn't forwarding
+   #     the config value (try `rdmaproxy = true` unquoted, matching the field type).
+   #   - if you DO see it but rdmaproxy errors/no-ops, it's a runsc-fork issue to
+   #     fix in the gvisor build (the device-init path), not a config problem.
+   ```
+2. **Use the proven annotation path** by enabling override. Add to
+   `[runsc_config]`: `allow-flag-override = "true"`, then keep the pod annotation
+   `dev.gvisor.flag.rdmaproxy: "true"`. ⚠️ `allow-flag-override` lets **any** pod
+   set **any** runsc flag via `dev.gvisor.flag.*` annotations — in a multi-tenant
+   cluster that is an isolation concern (a tenant could override nvproxy limits).
+   Gate it (admission/webhook stripping tenant annotations) or treat it as a
+   test-only toggle.
+
+Net: host driver + device injection are done and proven; the remaining gap is
+runsc rdmaproxy device-init, which needs one of the above node-config decisions
+(and possibly a gvisor-fork build fix). See [[gvisor-rdma-rdmaproxy]].
+
 ## Notes / gotchas
 
 - `mlx5_ib` depends on `macsec` (symbol `macsec_netdev_is_offloaded`), also in

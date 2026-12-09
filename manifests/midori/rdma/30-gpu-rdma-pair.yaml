@@ -21,7 +21,7 @@ spec:
     kubernetes.io/hostname: midori-nv-0
   containers:
     - name: rdma
-      image: 127.0.0.1:30500/perftest:latest
+      image: registry.midori/perftest:latest
       command: ["sleep", "infinity"]
       resources:
         limits:
@@ -44,7 +44,7 @@ spec:
     kubernetes.io/hostname: midori-nv-1
   containers:
     - name: rdma
-      image: 127.0.0.1:30500/perftest:latest
+      image: registry.midori/perftest:latest
       command: ["sleep", "infinity"]
       resources:
         limits:
