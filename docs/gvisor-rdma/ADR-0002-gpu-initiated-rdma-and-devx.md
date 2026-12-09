@@ -105,9 +105,13 @@ Action Item 0 closes).
 
 ## Action Items
 
-0. [ ] **Close the DEVX isolation gap now:** fail-closed `UVERBS_OBJECT_DEVX` (+ the
-   mlx5 DEVX object) in `policy.checkVerb`, independent of `enforce` mode; unit test
-   (DEVX → EPERM in both audit and enforce mode). Small.
+0. [x] **Close the DEVX isolation gap now:** fail-closed the whole driver-specific
+   (mlx5 DEVX) uverbs object namespace in `policy.checkVerb`, independent of
+   `enforce` mode; unit tests prove DEVX → EPERM in both audit and enforce mode
+   while core objects still pass in audit mode. **Done — gvisor `b78949012`**
+   (refuses any object id in a non-zero uverbs namespace, which covers DEVX,
+   DEVX_OBJ/UMEM, FLOW_MATCHER, UAR, VAR, ...; replaced by a modeled allow when
+   Slice D lands).
 1. [ ] **Slice A — DEVX marshalling:** object/method/attr ABI, FD attributes,
    mmap-command offsets, opaque firmware-blob passthrough in the generic marshaller.
 2. [ ] **Slice B — UAR→GPU peer mapping:** expose the NIC UAR to CUDA (dma-buf /
