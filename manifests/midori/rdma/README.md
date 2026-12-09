@@ -136,7 +136,95 @@ with `./autogen.sh && ./configure --enable-cuda --with-cuda=/usr/local/cuda` in 
 CUDA devel image, or use the MOFED/DOCA perftest. GPUDirect also needs the
 `nvidia-peermem`/dma-buf path available to the VF — verify on the host first.
 
+## Phase 4 — tenant isolation: connection-setup admission (agent + identity)
+
+Phases 1–3 prove RDMA *works* inside a sandbox. Phase 4 makes it *safe on the
+shared VF*: on a flat single-VPC fabric a GID identifies a node, not a tenant, so
+isolation is enforced at connection setup — `rdmaproxy` resolves the remote peer's
+tenant at `modify_qp`→RTR and refuses a cross-tenant connection (fail-closed). See
+[../../docs/gvisor-rdma/ADR-0001-rdmaproxy-tenant-isolation.md](../../docs/gvisor-rdma/ADR-0001-rdmaproxy-tenant-isolation.md)
+(Action Item 2). The sentry side (`pkg/sentry/devices/rdmaproxy`) and the per-node
+agent (`agent/`) are **built and unit-tested**; what remains is deploy + hardware.
+
+**Prerequisite — install the runsc build that has the verbs proxy (NODE STEP).**
+The binary currently on the nodes predates the verbs proxy (see Troubleshooting
+below). Build `runsc` from `feat/rdma-verbs-proxy` (HEAD `f188a0b4f`: verbs-ioctl
+proxy + connection-setup isolation + QPN registration) and install it the same way
+the existing nvproxy build was rolled out, then re-run the Phase 3 proof — inside
+the sandbox `ibv_devinfo` must now report `PORT_ACTIVE` instead of `ENOSYS`. Without
+this, the agent has nothing to talk to. (Per-node runsc replacement is a host step —
+run it yourself; it is not driven from here.)
+
+**1. Build & push the agent image (NODE STEP — needs registry push).**
+```sh
+cd agent
+docker build -t 127.0.0.1:30500/rdma-tenant-agent:latest .
+docker push 127.0.0.1:30500/rdma-tenant-agent:latest
+```
+
+**2. Label the RDMA nodes so the DaemonSet lands only there.**
+```sh
+kubectl label node nv-0 nv-1 midori.rdma/agent=true
+```
+
+**3. Create the agent↔agent peer token (do NOT commit the real value).**
+```sh
+kubectl -n kube-system create secret generic rdma-tenant-agent-peer \
+  --from-literal=token="$(openssl rand -hex 32)"
+# (k8s/secret.yaml is a placeholder; this command supersedes it.)
+```
+
+**4. Apply RBAC, NetworkPolicy, and the DaemonSet.**
+```sh
+kubectl apply -f agent/k8s/rbac.yaml -f agent/k8s/networkpolicy.yaml -f agent/k8s/daemonset.yaml
+kubectl -n kube-system rollout status ds/rdma-tenant-agent
+# agent publishes its node→GID map as a Node annotation; confirm:
+kubectl get nodes -o json | jq '.items[] | {name:.metadata.name, gids:.metadata.annotations["rdma.midori/gids"], url:.metadata.annotations["rdma.midori/agent-url"]}'
+```
+
+**5. Stamp the sandbox's tenant (platform-asserted, NOT tenant-settable).**
+`rdmaproxy` reads the OCI annotation `dev.gvisor.rdma/tenant` at boot; containerd
+propagates a **pod annotation** of the same key into the runsc OCI spec. Add it to
+every RDMA pod spec (the platform controller sets this — a tenant must not be able
+to write it):
+```yaml
+metadata:
+  annotations:
+    dev.gvisor.rdma/tenant: "tenant-aisware"   # the owning tenant's id
+    # dev.gvisor.rdma/registry-socket defaults to /run/rdmaproxy/agent.sock
+```
+With **no** annotation the proxy runs single-tenant passthrough (the Phase 3
+behaviour) — so Phase 3 pods are unaffected; isolation activates only once the
+annotation is present.
+
+**6. Verify registration + resolution, then the cross-tenant deny.**
+```sh
+# same-tenant pair (both annotated tenant-A): the RTR transition is ADMITTED.
+# Re-run the Phase-3 / cross-node ib_write_bw with both pods annotated tenant-A
+# -> bandwidth table prints (allowed). Agent log shows register(QPN) + resolve hits.
+kubectl -n kube-system logs -l app=rdma-tenant-agent --tail=20
+
+# cross-tenant pair (pod-A tenant-A, pod-B tenant-B): the RTR transition is REFUSED.
+# ib_write_bw fails to connect; the sandbox gets EPERM on modify_qp->RTR and the
+# runsc debug log records the cross-tenant denial. THIS is the isolation proof.
+```
+PASS = same-tenant connects, cross-tenant is refused at connection setup on both
+initiator and acceptor. That satisfies ADR Action Item 1 (the primary control).
+
+**Known limits at this stage** (tracked in the ADR / proxy README): per-QP
+deregistration on `destroy_qp` is hygiene-only (not wired); the agent↔agent channel
+is bearer-token + NetworkPolicy (mTLS is the hardening); FD-attribute translation
+and extended-`write()` verbs are not yet covered, so exercise the basic RC flow
+first.
+
 ## Troubleshooting: rdmaproxy not activating (observed 2026-12-09)
+
+> **RESOLVED (build exists).** The finding below — the deployed runsc had no verbs
+> proxy — was correct for that binary. The verbs device proxy has since been built
+> on `feat/rdma-verbs-proxy` (verbs-ioctl forwarding + doorbell/BAR mmap + the
+> connection-setup isolation in Phase 4). The fix is to install that runsc build on
+> the nodes (Phase 4 prerequisite); it is no longer a code gap.
+
 
 Status after Phases 1-3 on nv-1: host RDMA works, the device plugin **correctly
 injects** `/dev/infiniband/{uverbs0,rdma_cm,umad0,issm0}` into the gVisor sandbox
