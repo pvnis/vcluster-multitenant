@@ -36,7 +36,7 @@ that node's agent. Unknown GID or unreachable peer ⇒ not-found/error ⇒ the s
 docker build -t 127.0.0.1:30500/rdma-tenant-agent:latest .
 docker push 127.0.0.1:30500/rdma-tenant-agent:latest
 
-kubectl label node nv-0 nv-1 midori.rdma/agent=true
+kubectl label node midori-nv-0 midori-nv-1 midori.rdma/agent=true
 kubectl -n kube-system create secret generic rdma-tenant-agent-peer \
   --from-literal=token="$(openssl rand -hex 32)"
 kubectl apply -f k8s/rbac.yaml -f k8s/daemonset.yaml -f k8s/networkpolicy.yaml

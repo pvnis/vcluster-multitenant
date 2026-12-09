@@ -164,7 +164,7 @@ docker push 127.0.0.1:30500/rdma-tenant-agent:latest
 
 **2. Label the RDMA nodes so the DaemonSet lands only there.**
 ```sh
-kubectl label node nv-0 nv-1 midori.rdma/agent=true
+kubectl label node midori-nv-0 midori-nv-1 midori.rdma/agent=true
 ```
 
 **3. Create the agent↔agent peer token (do NOT commit the real value).**

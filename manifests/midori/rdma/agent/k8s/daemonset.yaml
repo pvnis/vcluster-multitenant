@@ -1,7 +1,7 @@
 # RDMA tenant agent — one per RDMA-capable node (nv-0, nv-1).
 #
 # Label the nodes first:
-#   kubectl label node nv-0 nv-1 midori.rdma/agent=true
+#   kubectl label node midori-nv-0 midori-nv-1 midori.rdma/agent=true
 #
 # The agent serves a host-local Unix socket (/run/rdmaproxy/agent.sock) that
 # gVisor's rdmaproxy connects to, and an agent↔agent HTTP /resolve endpoint on
