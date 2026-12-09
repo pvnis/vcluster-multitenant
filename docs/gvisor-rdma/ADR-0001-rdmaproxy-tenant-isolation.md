@@ -211,17 +211,22 @@ target architecture; it does not commit a delivery date.
 
 ## Action Items
 
-0. [ ] **GATING: scope + fund the gVisor verbs device proxy.** It does not exist (sysfs-only,
-   WIP — see Context). Decide whether to build it in-fork or drive it upstream, and whether
-   to gate tenant-facing RDMA on it or ship platform-internal RDMA first (Option C sequencing).
-   Nothing below is reachable until this is funded. Design it with the policy hooks (1) from
-   the start, not as a retrofit.
-1. [ ] **Verbs-proxy policy engine** — build in, as a default-deny uverbs-ioctl allowlist:
-   - [ ] GID pinning: force `sgid_index` to the tenant's GID on `get_context`/`modify_qp`/`create_ah`; reject others.
-   - [ ] `modify_qp` (RTR) rule: remote GID must be in the tenant's subnet/VLAN.
-   - [ ] QP-type gate: reject `IBV_QPT_RAW_PACKET` and `create_flow`; restrict/forbid DC absent per-tenant DC keys; gate `create_ah` destinations for UD.
-   - [ ] MR caps: per-sandbox count + total-bytes limit.
-   - [ ] mmap handler maps only the calling QP's doorbell/buffers.
+0. [~] **GATING: the gVisor verbs device proxy.** Slice 1 is BUILT: a new `rdmaproxy`
+   package (gVisor fork branch `feat/rdma-verbs-proxy`, commit `288b3fed6`) adds the
+   host-fd device proxy, a generic `RDMA_VERBS_IOCTL` marshaller, doorbell/BAR mmap
+   passthrough, and the policy hooks of (1) — designed in from the start, not retrofitted.
+   It compiles and passes `nogo` with Bazel 8.3.1. **Remaining before it is usable
+   end-to-end:** the `modify_qp` / GID-pin path (still legacy `write()`), FD-attribute
+   translation, and the `write()` command interface — so connection establishment is not
+   yet functional (resource creation + device discovery are). Then hardware validation,
+   gated behind the node steps in `manifests/midori/rdma/README.md`. Option C (platform-
+   internal RDMA first) remains a valid sequencing choice while those land.
+1. [~] **Verbs-proxy policy engine** — structure BUILT (`policy.go`); as a default-deny uverbs-ioctl allowlist:
+   - [ ] GID pinning: force `sgid_index` to the tenant's GID on `get_context`/`modify_qp`/`create_ah`; reject others. (Fields in place; not active until the modify_qp path lands and a tenant GID is plumbed — Action Item 2.)
+   - [ ] `modify_qp` (RTR) rule: remote GID must be in the tenant's subnet/VLAN. (Blocked on the modify_qp path, still legacy `write()`.)
+   - [x] QP-type gate: reject `IBV_QPT_RAW_PACKET` and `create_flow` (DONE for the ioctl create path; the write() create path is refused wholesale). DC restriction + `create_ah` UD destination gating still TODO.
+   - [x] MR caps: per-sandbox count cap implemented (total-bytes cap + destroy-decrement still TODO).
+   - [x] mmap handler maps only the calling QP's doorbell/buffers (identity passthrough of the host fd).
 2. [ ] **Tenant→GID/VLAN mapping** — how the proxy learns "my tenant's GID" (pod spec / annotation / device assignment), and VLAN-per-tenant allocation.
 3. [ ] **Completeness review** — enumerate the uverbs ioctl + mmap surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.
 4. [ ] **Document the gVisor-root caveat** in the tenant security model; get security sign-off on Option B as interim.
