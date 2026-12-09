@@ -93,12 +93,28 @@ Instead the tenant boundary is enforced **as an explicit same-tenant admission c
   cross-tenant *accept* (e.g. a listening RDMA server accepting a neighbor) can form a
   connection. This is the cut that blocks cross-tenant connection setup.
 - Resolving a **remote** (node, QPN)→tenant needs cluster-wide state (the peer's QPN was
-  allocated on another node). **Chosen mechanism: a central registry** (in the controller):
-  each node's rdmaproxy registers `(node, QPN, tenant)` on `create_qp` and queries
-  `(node, QPN)→tenant` at RTR, **fail-closed** on an unknown/unreachable mapping. The
-  connect path is already slow, so a lookup RTT there is acceptable. Alternatives
-  (node-published tables, a CM broker) are recorded under *Peer-tenant resolution* below for
-  future reconsideration.
+  allocated on another node). **Chosen mechanism: a per-node agent (DaemonSet)**, split by
+  churn:
+  - **Tenant identity is platform-asserted**, not looked up: the sandbox's tenant is set by
+    the platform in the runsc OCI spec annotation, so rdmaproxy knows its *own* tenant at
+    boot. On `create_qp` it registers `(QPN → own tenant)` with its **local** node agent over
+    a **host-local Unix socket** (the sentry↔agent transport — no kube credentials in the
+    sentry, not reachable by tenant code); it deregisters on `destroy_qp` and the agent drops
+    a sandbox's QPNs on teardown.
+  - The agent holds its node's `QPN→tenant` table **in memory** (ephemeral, high-churn — a
+    NCCL job alone is O(ranks²) QPs; this must never touch etcd).
+  - **K8s holds only the low-churn `node→GID` directory**: each agent reads its VF's RoCE GID
+    from sysfs and annotates its `Node` object; agents read the directory via an informer
+    cache to map a peer `dgid → node → agent endpoint`.
+  - At `modify_qp`→RTR, rdmaproxy hands the local agent `(dgid, dest_qp_num)`; the agent maps
+    `dgid→node`, queries **that node's agent** for `QPN→tenant` (agent↔agent on the platform
+    network, authenticated, tenant-unreachable), and the transition is refused unless the
+    peer's tenant equals the sandbox's. **Fail-closed** on any miss/unreachable — connection
+    setup is slow, so the lookup RTT is affordable.
+
+  Alternatives (a central aggregator, a CM broker) are recorded under *Peer-tenant
+  resolution* below. **IB/RoCE PKey partitioning was considered and rejected** as the
+  hardware alternative: mlx5 RoCE PKey enforcement is not trustworthy as a tenant boundary.
 - rdmaproxy runs as a **default-deny allowlist** over the uverbs ioctls, **rejects
   raw-packet QPs** (`IBV_QPT_RAW_PACKET`) and `create_flow`, restricts/forbids **DC**
   unless per-tenant DC keys can be enforced, **caps MR count/size**, and **maps only the
@@ -157,13 +173,14 @@ Because there is no per-tenant VPC, the RTR admission check must resolve a *remo
 
 | Mechanism | How | Pros | Cons |
 |-----------|-----|------|------|
-| **Central registry** *(chosen, now)* | rdmaproxy registers `(node, QPN, tenant)` on `create_qp` with a controller-hosted service; queries it at RTR, fail-closed | Single source of truth; simplest correct option; no app changes; connect-path RTT is cheap relative to setup | New control-plane dependency (needs HA); a lookup on every RTR |
-| **Node-published tables** *(future)* | Each node's rdmaproxy publishes its QPN→tenant table (CRD / controller-fanout); peers cache it | No central query on the hot path; degrades to local cache reads | Eventually-consistent → must refuse until a mapping propagates (connect races); more moving parts; an optimization of the central registry, worth it only if lookup latency bites |
-| **CM broker / pairing** *(future)* | rdmaproxy or a per-node agent mediates the out-of-band QPN/GID/rkey exchange so only same-tenant endpoints are ever paired | Strongest — a tenant never even sees a cross-tenant peer; isolation does not depend on apps using modify_qp "honestly" | Highest app-compatibility friction (raw-libibverbs apps must use the provided CM endpoint); larger build; revisit if we need to stop confirming peers after the fact and instead prevent discovery |
+| **Per-node agent** *(chosen, now)* | DaemonSet agent per node; holds its node's `QPN→tenant` in memory (fed by local rdmaproxy over a host-local socket); K8s holds only `node→GID`; agent↔agent query at RTR, fail-closed | Keeps high-churn per-QP state out of etcd; tenant identity is platform-asserted (no pod→tenant lookup); the local socket is also the clean sentry↔registry transport (no kube creds in the sentry); scales with nodes, not jobs | Agent↔agent query + authn to build; a new per-node component; RTR lookup is a cross-node RTT (acceptable on the slow connect path) |
+| **Central aggregator** *(future)* | A single service aggregates all nodes' QPN→tenant (streamed from node agents) and answers queries | One query endpoint; no agent↔agent fan-out | Needs HA; still must hold the high-churn table (in memory, not etcd); the node agent is the fan-out-free equivalent without a central SPOF |
+| **CM broker / pairing** *(future)* | rdmaproxy or a per-node agent mediates the out-of-band QPN/GID/rkey exchange so only same-tenant endpoints are ever paired | Strongest — a tenant never even *sees* a cross-tenant peer; does not depend on apps using modify_qp "honestly" | Highest app-compatibility friction (raw-libibverbs apps must use the provided CM endpoint); larger build; revisit to move from "confirm the peer at RTR" to "a tenant can never discover a cross-tenant peer" |
+| **IB/RoCE PKey partitioning** *(rejected)* | Assign each tenant a PKey; HCA refuses cross-partition RC connect in hardware → no registry at all | Would delete the registry; hardware-enforced | **mlx5 RoCE PKey enforcement is not trustworthy** as a tenant boundary (commonly only the default `0xffff` partition); cannot be relied on |
 
-Start with the central registry; revisit node-published tables if RTR lookup latency or
-registry availability becomes a problem, and the CM broker if we need to move from
-"confirm the peer at RTR" to "a tenant can never discover a cross-tenant peer."
+Start with the per-node agent; a central aggregator only if agent↔agent fan-out becomes a
+problem, and the CM broker if we need to move from "confirm the peer at RTR" to "a tenant can
+never discover a cross-tenant peer." PKey is out — we cannot trust it on this NIC.
 
 ### Option C: Do not expose RDMA to tenants (host-/platform-only)
 
@@ -266,7 +283,12 @@ target architecture; it does not commit a delivery date.
    - [x] QP-type gate: reject `IBV_QPT_RAW_PACKET` and `create_flow` (DONE for the ioctl create path; the write() create path is refused wholesale). DC restriction + `create_ah` UD destination gating still TODO.
    - [x] MR caps: per-sandbox count cap implemented (total-bytes cap + destroy-decrement still TODO).
    - [x] mmap handler maps only the calling QP's doorbell/buffers (identity passthrough of the host fd).
-2. [ ] **Central peer-tenant registry + sandbox tenant identity** (critical-path: switches isolation from passthrough to active). Three parts: (a) **per-sandbox tenant identity** plumbed from the pod spec / annotation / device assignment to rdmaproxy (same plumbing the retired GID approach needed; label is now a tenant ID, not a GID); (b) rdmaproxy **registers `(node, QPN, tenant)` on `create_qp`** (it already sees the QPN in the create response) and **deregisters on destroy**; (c) a **controller-hosted registry service** rdmaproxy queries at RTR for `(node, QPN)→tenant`, **fail-closed** on unknown/unreachable. Define the registry API + the `dgid→node` resolution. See *Peer-tenant resolution* for the chosen mechanism and future alternatives.
+2. [ ] **Per-node agent + sandbox tenant identity** (critical-path: switches isolation from passthrough to active). Parts:
+   - (a) **Sandbox tenant identity** plumbed as a platform-set OCI spec annotation → read by rdmaproxy at boot, so the sentry knows its own tenant (no pod→tenant lookup needed; label is a tenant ID). Must be platform-asserted, not tenant-settable.
+   - (b) rdmaproxy **registers `QPN→tenant` on `create_qp`** (it sees the QPN in the create response) and **deregisters on `destroy_qp`**, over a **host-local Unix socket** to the local node agent. Define this socket protocol — it is the sentry↔registry transport across the seccomp boundary (add the socket connect/sendmsg to `seccomp_filters.go`, scoped to that path).
+   - (c) **Node-agent DaemonSet**: in-memory `QPN→tenant` table per node; reads its VF GID from sysfs and publishes `node→GID` as a `Node` annotation (informer cache for the reverse map); **agent↔agent query** (authenticated, platform-network only) answering `(dgid, QPN)→tenant` for RTR, **fail-closed** on miss/unreachable; drops a sandbox's QPNs on teardown.
+   - (d) Repoint `policy.checkModifyQP` from the (retired) GID-subnet predicate to the peer-tenant query, enforced on both initiator and acceptor.
+   See *Peer-tenant resolution* for the chosen mechanism and alternatives.
 3. [ ] **Completeness review** — enumerate the uverbs ioctl + mmap surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.
 4. [ ] **Document the gVisor-root caveat** in the tenant security model; get security sign-off on Option B as interim.
 5. [ ] **Record Option A migration triggers** (per-tenant VF/SF availability) and keep the policy engine portable to it.
