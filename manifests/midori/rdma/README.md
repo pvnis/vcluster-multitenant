@@ -3,6 +3,14 @@
 Enables `rdmaproxy` so gVisor (runsc) sandboxes can use the Mellanox VF's RDMA
 verbs (libibverbs / NCCL / GPUDirect). Background: [[gvisor-rdma-rdmaproxy]].
 
+**Tenant isolation model:** this enablement is scoped to RDMA *within* a single
+tenant's trust domain. How cross-tenant memory isolation is enforced (rdmaproxy
+as a control-path admission layer on the shared VF, GID/VLAN as the tenant label,
+HCA PD/rkey as backstop) is decided in
+[../../docs/gvisor-rdma/ADR-0001-rdmaproxy-tenant-isolation.md](../../docs/gvisor-rdma/ADR-0001-rdmaproxy-tenant-isolation.md).
+The ADR's Action Items are the acceptance criteria for finishing the rdmaproxy
+work below — not just a working `ibv_devinfo`.
+
 Hardware: each node has one `ConnectX Family mlx5Gen Virtual Function`
 (`15b3:101e`), RoCE (Ethernet link_layer), bound to netdev `ens7`. Kernel
 `6.8.0-88-generic`.
