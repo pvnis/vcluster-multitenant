@@ -1,0 +1,85 @@
+# RDMA tenant agent — one per RDMA-capable node (nv-0, nv-1).
+#
+# Label the nodes first:
+#   kubectl label node nv-0 nv-1 midori.rdma/agent=true
+#
+# The agent serves a host-local Unix socket (/run/rdmaproxy/agent.sock) that
+# gVisor's rdmaproxy connects to, and an agent↔agent HTTP /resolve endpoint on
+# the pod network. See ADR-0001 (docs/gvisor-rdma).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rdma-tenant-agent
+  namespace: kube-system
+  labels: {app: rdma-tenant-agent}
+spec:
+  selector:
+    matchLabels: {app: rdma-tenant-agent}
+  template:
+    metadata:
+      labels: {app: rdma-tenant-agent}
+    spec:
+      serviceAccountName: rdma-tenant-agent
+      nodeSelector:
+        midori.rdma/agent: "true"
+      tolerations:
+        - operator: Exists   # platform daemon: run despite GPU/other taints
+      # Pod network (NOT hostNetwork): POD_IP is the Cilium pod IP other agents
+      # reach for /resolve, policed by the NetworkPolicy.
+      containers:
+        - name: agent
+          image: 127.0.0.1:30500/rdma-tenant-agent:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: SOCKET_PATH
+              value: /run/rdmaproxy/agent.sock
+            - name: PEER_LISTEN
+              value: ":8099"
+            - name: PEER_PORT
+              value: "8099"
+            - name: IB_DEVICE
+              value: mlx5_0
+            - name: IB_PORT
+              value: "1"
+            # The RDMA VLAN sub-interface whose RoCEv2 GID is the node identity
+            # (10.100.0.0/24 on VLAN 106). Adjust per fabric wiring.
+            - name: IB_NDEV
+              value: enp0s7.106
+            - name: SYSFS_ROOT
+              value: /host-sys
+            - name: PEER_TOKEN_FILE
+              value: /etc/rdma-agent/token
+          ports:
+            - name: peer
+              containerPort: 8099
+          volumeMounts:
+            - name: agent-sock
+              mountPath: /run/rdmaproxy
+            - name: host-sys
+              mountPath: /host-sys
+              readOnly: true
+            - name: peer-token
+              mountPath: /etc/rdma-agent
+              readOnly: true
+          securityContext:
+            # Trusted per-node platform daemon: creates the host socket and reads
+            # host sysfs. Runs as root for host-socket ownership; no capabilities.
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          # No httpGet liveness probe: the kubelet probe originates from the node
+          # (host network) and would need a host→pod allowance alongside the
+          # agent-only NetworkPolicy. /healthz is exposed for manual/debug use;
+          # add an exec or host-allowed probe once the netpol story is settled.
+      volumes:
+        - name: agent-sock
+          hostPath: {path: /run/rdmaproxy, type: DirectoryOrCreate}
+        - name: host-sys
+          hostPath: {path: /sys, type: Directory}
+        - name: peer-token
+          secret: {secretName: rdma-tenant-agent-peer}

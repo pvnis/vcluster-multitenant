@@ -1,0 +1,24 @@
+# Restrict the agent↔agent /resolve endpoint (8099) to agent pods only, so a
+# tenant workload cannot query or spoof the QPN→tenant registry. Combined with
+# the shared bearer token in peer.go; mTLS is the intended hardening.
+#
+# NOTE: this governs pod→pod traffic. Kubelet health probes originate from the
+# node (host) and are not covered here (the DaemonSet omits an httpGet probe for
+# that reason). If you add a host-sourced probe, allow the host/remote-node
+# entity via a CiliumNetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rdma-tenant-agent
+  namespace: kube-system
+spec:
+  podSelector:
+    matchLabels: {app: rdma-tenant-agent}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: rdma-tenant-agent}
+      ports:
+        - protocol: TCP
+          port: 8099

@@ -1,0 +1,35 @@
+# ServiceAccount + RBAC for the RDMA tenant agent.
+# It needs only to read all Nodes (build the gid→node directory) and patch its
+# own Node's annotations (publish this node's GID + agent URL).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rdma-tenant-agent
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rdma-tenant-agent
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  # Patch is used only to set this node's own annotations; node name cannot be
+  # constrained in RBAC, so the agent writes only to spec.nodeName by code.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rdma-tenant-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rdma-tenant-agent
+subjects:
+  - kind: ServiceAccount
+    name: rdma-tenant-agent
+    namespace: kube-system
