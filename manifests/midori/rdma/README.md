@@ -143,35 +143,43 @@ rdmaproxy is not materialising the RDMA device, even though:
   (and `allow-flag-override`), so the key is not an unknown-field drop;
 - the host side is fully up (`rdma link` ACTIVE, `ibv_devinfo` = PORT_ACTIVE).
 
-Setting it per-pod instead (`dev.gvisor.flag.rdmaproxy: "true"`) proves the
-annotation path reaches runsc but is refused:
-`error setting flag rdmaproxy="true": flag override disabled, use --allow-flag-override`.
+### Diagnosed 2026-12-09 (debug-log is enabled on nv-1, `/var/log/runsc/<id>.log`)
 
-So the flag is understood everywhere; the question is why the config-file value
-doesn't light up the proxy. Two things to try (both are **node-config steps**):
+Root cause is **in the runsc build's rdmaproxy, not our config/wiring.** Reading
+the gvisor-rdma-test sandbox's boot log proved:
 
-1. **Confirm the flag actually reaches the runsc boot.** Temporarily enable the
-   debug log for one sandbox and read what rdmaproxy does at init:
-   ```sh
-   # in [runsc_config]: debug-log = "/var/log/runsc/%ID%/" and strace=false
-   # recreate the pod, then on the node:
-   grep -riE 'rdma|uverbs|RDMAProxy' /var/log/runsc/<sandbox-id>/ | head
-   #   - if you DON'T see --rdmaproxy in the boot Args, the shim isn't forwarding
-   #     the config value (try `rdmaproxy = true` unquoted, matching the field type).
-   #   - if you DO see it but rdmaproxy errors/no-ops, it's a runsc-fork issue to
-   #     fix in the gvisor build (the device-init path), not a config problem.
-   ```
-2. **Use the proven annotation path** by enabling override. Add to
-   `[runsc_config]`: `allow-flag-override = "true"`, then keep the pod annotation
-   `dev.gvisor.flag.rdmaproxy: "true"`. ⚠️ `allow-flag-override` lets **any** pod
-   set **any** runsc flag via `dev.gvisor.flag.*` annotations — in a multi-tenant
-   cluster that is an isolation concern (a tenant could override nvproxy limits).
-   Gate it (admission/webhook stripping tenant annotations) or treat it as a
-   test-only toggle.
+- `--rdmaproxy=true` reaches **every** layer: `runsc create`, the `runsc-sandbox
+  … boot …` sentry invocation, and `runsc-gofer`. So the config-file flag is
+  plumbed correctly end-to-end — NOT a dropped key, NOT a quoting issue, and the
+  config path needs **no** `allow-flag-override`.
+- The sentry boot even reports `NVProxyCaps=compute,utility,rdma`.
+- But the sentry logs **no rdmaproxy activity at all** — no device init, no
+  uverbs handling, no `/sys/class/infiniband` synthesis.
+- The in-sandbox `/dev/infiniband/uverbs0` carries the **real host major:minor
+  (231:192)** → it's a generic gofer **passthrough** device node, not a
+  gVisor-synthesised proxy device. A passthrough char device has no ioctl
+  implementation in the sentry ⇒ `ibv_*` → ENOSYS.
 
-Net: host driver + device injection are done and proven; the remaining gap is
-runsc rdmaproxy device-init, which needs one of the above node-config decisions
-(and possibly a gvisor-fork build fix). See [[gvisor-rdma-rdmaproxy]].
+Leading hypothesis: rdmaproxy is meant to **create its own** proxied uverbs
+device in the sentry (registering the verbs-ioctl handlers + sysfs), but here the
+device-plugin injects the raw host device into the OCI spec, which the gofer
+exposes as a plain passthrough node that shadows/bypasses the proxy. Either the
+proxy device-init path isn't wired in this build, or it doesn't claim a
+spec-provided device.
+
+**Next step is a gvisor-fork investigation (runsc build owner), not a node-config
+change.** Questions for that work:
+- Does this runsc build's rdmaproxy actually implement uverbs-device creation +
+  the `RDMA_VERBS_IOCTL` proxy + `/sys/class/infiniband` synthesis, or only carry
+  the flag?
+- How is the uverbs device supposed to be presented to the sentry — does
+  rdmaproxy create it itself (so the device plugin should only gate scheduling,
+  not inject the raw node), or must the spec list it (as we do)?
+- Any second flag/allowlist needed (e.g. an RDMA device allowlist) beyond
+  `--rdmaproxy`?
+
+What is NOT the problem: host driver (done), device scheduling/injection (works),
+flag plumbing (verified). See [[gvisor-rdma-rdmaproxy]].
 
 ## Notes / gotchas
 
