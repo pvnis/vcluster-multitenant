@@ -72,27 +72,46 @@ per-operation policing is neither possible nor required.
 
 ## Decision
 
-Implement tenant isolation **in rdmaproxy as a control-path admission layer**, using
-**GID/VLAN as the per-tenant label** and the **HCA's PD/rkey checks as the backstop**, on
-the shared VF. Concretely:
+Implement tenant isolation **in rdmaproxy as a control-path admission layer** enforced **at
+connection setup**, with the **HCA's PD/rkey checks + RC connection asymmetry as the
+backstop**, on the shared VF.
 
-- Assign each RDMA-using tenant its own **VLAN + GID** (we already carry `.106/.107/.108`;
-  generalize to a per-tenant allocation). The GID is a routable tenant identity.
-- rdmaproxy **pins each sandbox to its tenant's GID** and **enforces on `modify_qp` (RTR)
-  that the remote GID is in the tenant's own subnet/VLAN** — this is the cut that blocks
-  cross-tenant connection setup, and it needs no cross-node QPN registry because the GID
-  subnet carries the tenant.
+**Decision update (2026-12-09): no per-tenant VPC for now.** The RDMA fabric is a single
+flat Hedgehog VPC — one VLAN (106), one GID subnet, effectively one RoCEv2 GID per node
+(see `manifests/midori/rdma/README.md` and `infra-handoff.md`). Per-tenant VLAN→VPC
+segmentation is deferred (and is an open question even for the bare-metal product). **The
+tenant label therefore cannot be the GID/VLAN** — on a flat VPC a GID identifies a *node*,
+not a tenant, so GID-subnet matching and `sgid_index` pinning cannot separate tenants.
+Instead the tenant boundary is enforced **as an explicit same-tenant admission check at
+`modify_qp`→RTR**, keyed on the peer's identity carried in that command. Concretely:
+
+- rdmaproxy mediates every QP lifecycle op. On `create_qp` it records the new QPN against
+  the sandbox's tenant; on `modify_qp`→RTR it reads the **peer identity** burned into the
+  QP — `dgid` (→ remote node) + `dest_qp_num` (remote QPN) — resolves that peer's tenant,
+  and **refuses the transition if the peer is not the sandbox's own tenant.** Both the
+  initiator and the acceptor enforce this, so neither a cross-tenant *initiate* nor a
+  cross-tenant *accept* (e.g. a listening RDMA server accepting a neighbor) can form a
+  connection. This is the cut that blocks cross-tenant connection setup.
+- Resolving a **remote** (node, QPN)→tenant needs cluster-wide state (the peer's QPN was
+  allocated on another node). **Chosen mechanism: a central registry** (in the controller):
+  each node's rdmaproxy registers `(node, QPN, tenant)` on `create_qp` and queries
+  `(node, QPN)→tenant` at RTR, **fail-closed** on an unknown/unreachable mapping. The
+  connect path is already slow, so a lookup RTT there is acceptable. Alternatives
+  (node-published tables, a CM broker) are recorded under *Peer-tenant resolution* below for
+  future reconsideration.
 - rdmaproxy runs as a **default-deny allowlist** over the uverbs ioctls, **rejects
   raw-packet QPs** (`IBV_QPT_RAW_PACKET`) and `create_flow`, restricts/forbids **DC**
   unless per-tenant DC keys can be enforced, **caps MR count/size**, and **maps only the
   calling QP's doorbell/buffers** (nothing device-global).
 - Connection setup (RDMA-CM) stays on the **Cilium-policed pod network**, so a neighbor
-  cannot even discover a tenant's QPs — the control-plane half of the boundary, reusing
-  existing tenant-netpol.
+  cannot even *discover* a tenant's QPs through the legitimate handshake — a defense-in-depth
+  layer. We do **not** rely on it as the boundary (on a flat L2 the RoCE-CM UDP path itself
+  is shared), which is exactly why the rdmaproxy RTR admission check above is the primary
+  control.
 
-This is "software-defined RDMA tenancy": we accept that the root of the RDMA tenant
-boundary is **gVisor's sandbox integrity + rdmaproxy's allowlist completeness**, rather
-than a hardware VF boundary.
+This is "software-defined RDMA tenancy": the root of the RDMA tenant boundary is **gVisor's
+sandbox integrity + rdmaproxy's allowlist completeness + the registry's correctness**,
+rather than a hardware VF or fabric-VPC boundary.
 
 ## Options Considered
 
@@ -130,6 +149,21 @@ isolation argument is sound given the control-path reduction above.
 strictly weaker-in-depth than Option A by exactly the gVisor-escape surface; covers memory,
 not performance (shared VF ⇒ NIC-resource contention is a separate QoS problem); correctness
 depends on the allowlist being exhaustive (one un-proxied control ioctl = a hole).
+
+#### Peer-tenant resolution (Option B sub-decision, flat-VPC model)
+
+Because there is no per-tenant VPC, the RTR admission check must resolve a *remote*
+(node, QPN)→tenant. Three ways to get that mapping, evaluated 2026-12-09:
+
+| Mechanism | How | Pros | Cons |
+|-----------|-----|------|------|
+| **Central registry** *(chosen, now)* | rdmaproxy registers `(node, QPN, tenant)` on `create_qp` with a controller-hosted service; queries it at RTR, fail-closed | Single source of truth; simplest correct option; no app changes; connect-path RTT is cheap relative to setup | New control-plane dependency (needs HA); a lookup on every RTR |
+| **Node-published tables** *(future)* | Each node's rdmaproxy publishes its QPN→tenant table (CRD / controller-fanout); peers cache it | No central query on the hot path; degrades to local cache reads | Eventually-consistent → must refuse until a mapping propagates (connect races); more moving parts; an optimization of the central registry, worth it only if lookup latency bites |
+| **CM broker / pairing** *(future)* | rdmaproxy or a per-node agent mediates the out-of-band QPN/GID/rkey exchange so only same-tenant endpoints are ever paired | Strongest — a tenant never even sees a cross-tenant peer; isolation does not depend on apps using modify_qp "honestly" | Highest app-compatibility friction (raw-libibverbs apps must use the provided CM endpoint); larger build; revisit if we need to stop confirming peers after the fact and instead prevent discovery |
+
+Start with the central registry; revisit node-published tables if RTR lookup latency or
+registry availability becomes a problem, and the CM broker if we need to move from
+"confirm the peer at RTR" to "a tenant can never discover a cross-tenant peer."
 
 ### Option C: Do not expose RDMA to tenants (host-/platform-only)
 
@@ -222,16 +256,17 @@ target architecture; it does not commit a delivery date.
    isolation (it is a passthrough until then); FD-attribute translation; extended (EX)
    `write()` commands; then hardware validation, gated behind the node steps in
    `manifests/midori/rdma/README.md`. Resource creation, device discovery, and QP state
-   transitions are now proxyable. Option C (platform-internal RDMA first) remains a valid
-   sequencing choice while those land.
+   transitions are now proxyable. **Remaining to *activate* isolation:** the connection-setup
+   peer-tenant registry (Action Item 2) — not GID/VLAN plumbing, which the flat-VPC decision
+   retired. Option C (platform-internal RDMA first) remains a valid sequencing choice while
+   those land.
 1. [~] **Verbs-proxy policy engine** — structure BUILT (`policy.go`); as a default-deny uverbs-ioctl allowlist:
-   - [x] GID pinning: `modify_qp` on the RTR transition pins `sgid_index` to the tenant's GID (slice 2, `policy.checkModifyQP`, unit-tested). `get_context`/`create_ah` source-GID pinning still TODO. Active once a tenant GID is plumbed (Action Item 2).
-   - [x] `modify_qp` (RTR) rule: remote GID must be in the tenant's subnet/VLAN — implemented in slice 2 (the legacy `write()` modify_qp path is now forwarded, with this check gating it). Unit-tested; active once subnets are plumbed (Action Item 2).
+   - [~] **Connection-setup same-tenant check (the primary control, flat-VPC model):** on `modify_qp`→RTR, read the peer identity (`dgid`→node + `dest_qp_num`) and refuse if the peer's tenant ≠ the sandbox's. The `modify_qp` parse/mutate machinery and the RTR hook are BUILT in slice 2; **slice 3 repoints the predicate** from GID-subnet to a peer-tenant lookup and wires the registry (Action Item 2).
+   - [~] GID-subnet check + `sgid_index` pinning: BUILT in slice 2 (`policy.checkModifyQP`, unit-tested) but **SUPERSEDED by the flat-VPC decision** — on one VPC/one GID subnet these do not separate tenants, so they are inert. Kept in tree (cheap, and they become meaningful again under a future per-tenant VPC / per-tenant GID), but they are not the enforcement path.
    - [x] QP-type gate: reject `IBV_QPT_RAW_PACKET` and `create_flow` (DONE for the ioctl create path; the write() create path is refused wholesale). DC restriction + `create_ah` UD destination gating still TODO.
    - [x] MR caps: per-sandbox count cap implemented (total-bytes cap + destroy-decrement still TODO).
    - [x] mmap handler maps only the calling QP's doorbell/buffers (identity passthrough of the host fd).
-2. [ ] **Tenant→GID/VLAN mapping** (now the critical-path item: it switches the slice-2 GID
-   isolation from passthrough to active). The proxy already exposes `Policy.SetTenantGID(gidIndex, subnets)`; what remains is deciding how the sandbox learns "my tenant's GID index + subnet(s)" (pod spec / annotation / device assignment), the VLAN-per-tenant allocation, and calling `SetTenantGID` from the boot wiring.
+2. [ ] **Central peer-tenant registry + sandbox tenant identity** (critical-path: switches isolation from passthrough to active). Three parts: (a) **per-sandbox tenant identity** plumbed from the pod spec / annotation / device assignment to rdmaproxy (same plumbing the retired GID approach needed; label is now a tenant ID, not a GID); (b) rdmaproxy **registers `(node, QPN, tenant)` on `create_qp`** (it already sees the QPN in the create response) and **deregisters on destroy**; (c) a **controller-hosted registry service** rdmaproxy queries at RTR for `(node, QPN)→tenant`, **fail-closed** on unknown/unreachable. Define the registry API + the `dgid→node` resolution. See *Peer-tenant resolution* for the chosen mechanism and future alternatives.
 3. [ ] **Completeness review** — enumerate the uverbs ioctl + mmap surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.
 4. [ ] **Document the gVisor-root caveat** in the tenant security model; get security sign-off on Option B as interim.
 5. [ ] **Record Option A migration triggers** (per-tenant VF/SF availability) and keep the policy engine portable to it.
