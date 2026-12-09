@@ -74,6 +74,60 @@ Revert: `sudo cp -a /etc/runsc/config.toml.bak-YYYY-MM-DD /etc/runsc/config.toml
    kubectl delete -f 20-gvisor-rdma-test.yaml    # cleanup
    ```
 
+## Cross-node test: two pods, each a GPU slice + RDMA (nv-0 ↔ nv-1)
+
+Yes — this is the real validation. `30-gpu-rdma-pair.yaml` runs one gVisor pod on
+each node, each with a HAMi GPU slice **and** `rdma/hca_shared`. Stage it so each
+layer is isolated:
+
+**The one real unknown is the cross-node RoCE data path** between the two VFs
+(fabric L2/L3 + PFC/ECN). Settle it FIRST with a host↔host run (no k8s, no gVisor):
+
+```sh
+# find the RoCEv2 GID index whose netdev is the VLAN that both nodes share
+# (10.100.0.0/24: nv-0=.110, nv-1=.111). Run on either node:
+for i in /sys/class/infiniband/mlx5_0/ports/1/gids/*; do idx=${i##*/};
+  g=$(cat "$i"); [ "$g" = 0000:0000:0000:0000:0000:0000:0000:0000 ] && continue;
+  echo "gidx=$idx type=$(cat /sys/class/infiniband/mlx5_0/ports/1/gid_attrs/types/$idx 2>/dev/null) ndev=$(cat /sys/class/infiniband/mlx5_0/ports/1/gid_attrs/ndevs/$idx 2>/dev/null) gid=$g"; done
+# pick the entry with type "RoCE v2" and ndev = enp0s7.106 -> that gidx is <G>
+
+# nv-0 host (server):     ib_write_bw -d mlx5_0 -x <G> -F
+# nv-1 host (client):     ib_write_bw -d mlx5_0 -x <G> -F 10.100.0.110
+```
+
+If that reports a BW number, the fabric is good and any pod-level failure is the
+gVisor/plugin layer. If it hangs, the RoCE fabric between the VFs needs fixing
+(PFC / routing) — independent of midori.
+
+**Then the pod↔pod test:**
+
+1. Build & push the perftest image (`perftest.Dockerfile`) to
+   `127.0.0.1:30500/perftest:latest`.
+2. Ensure Phase 2 (rdmaproxy) + `10-rdma-shared-dp.yaml` are applied.
+3. `kubectl apply -f 30-gpu-rdma-pair.yaml` ; wait both Ready.
+4. Confirm each sandbox sees the device: `kubectl exec rdma-gpu-nv0 -- ibv_devinfo | grep -E 'hca_id|state'` → `mlx5_0 … PORT_ACTIVE`.
+5. Run the transfer. The ib_write_bw TCP handshake goes over the **pod network**
+   (Cilium routes pod→pod across nodes); the RDMA data path uses the **GID** (`-x <G>`),
+   so point the client at the server **pod IP** for the handshake:
+   ```sh
+   SRV=$(kubectl get pod rdma-gpu-nv0 -o jsonpath='{.status.podIP}')
+   kubectl exec rdma-gpu-nv0 -- ib_write_bw -d mlx5_0 -x <G> -F &     # server
+   kubectl exec rdma-gpu-nv1 -- ib_write_bw -d mlx5_0 -x <G> -F "$SRV" # client
+   ```
+   PASS = a bandwidth table prints on the client → RDMA worked between two gVisor
+   sandboxes on different nodes, each also holding a GPU slice.
+6. Cleanup: `kubectl delete -f 30-gpu-rdma-pair.yaml`.
+
+### GPUDirect (RDMA straight from GPU memory)
+
+The distro perftest is not CUDA-enabled, so steps above move **host** memory. For
+true GPUDirect RDMA (dma-buf path, which gVisor rdmaproxy supports), use a
+CUDA-enabled perftest and add `--use_cuda=0` to both sides:
+`ib_write_bw -d mlx5_0 -x <G> --use_cuda=0 -F [SRV]`. Build perftest from source
+with `./autogen.sh && ./configure --enable-cuda --with-cuda=/usr/local/cuda` in a
+CUDA devel image, or use the MOFED/DOCA perftest. GPUDirect also needs the
+`nvidia-peermem`/dma-buf path available to the VF — verify on the host first.
+
 ## Notes / gotchas
 
 - `mlx5_ib` depends on `macsec` (symbol `macsec_netdev_is_offloaded`), also in
