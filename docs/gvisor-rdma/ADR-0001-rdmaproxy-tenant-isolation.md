@@ -211,23 +211,27 @@ target architecture; it does not commit a delivery date.
 
 ## Action Items
 
-0. [~] **GATING: the gVisor verbs device proxy.** Slice 1 is BUILT: a new `rdmaproxy`
-   package (gVisor fork branch `feat/rdma-verbs-proxy`, commit `288b3fed6`) adds the
-   host-fd device proxy, a generic `RDMA_VERBS_IOCTL` marshaller, doorbell/BAR mmap
-   passthrough, and the policy hooks of (1) — designed in from the start, not retrofitted.
-   It compiles and passes `nogo` with Bazel 8.3.1. **Remaining before it is usable
-   end-to-end:** the `modify_qp` / GID-pin path (still legacy `write()`), FD-attribute
-   translation, and the `write()` command interface — so connection establishment is not
-   yet functional (resource creation + device discovery are). Then hardware validation,
-   gated behind the node steps in `manifests/midori/rdma/README.md`. Option C (platform-
-   internal RDMA first) remains a valid sequencing choice while those land.
+0. [~] **GATING: the gVisor verbs device proxy.** Slices 1 and 2 are BUILT (gVisor fork
+   branch `feat/rdma-verbs-proxy`; slice 1 `288b3fed6`, slice 2 `26aa98b4c`). Slice 1:
+   host-fd device proxy, generic `RDMA_VERBS_IOCTL` marshaller, doorbell/BAR mmap
+   passthrough, policy hooks. Slice 2: the legacy `write()` path incl. `modify_qp`
+   forwarding (QP state transitions / connection establishment) and the GID-isolation
+   rule (remote-GID subnet check + source-GID pinning on RTR), unit-tested. Compiles,
+   unit test passes, `nogo` clean with Bazel 8.3.1. **Remaining before it is usable
+   end-to-end:** tenant GID/VLAN config plumbing (Action Item 2) to *activate* GID
+   isolation (it is a passthrough until then); FD-attribute translation; extended (EX)
+   `write()` commands; then hardware validation, gated behind the node steps in
+   `manifests/midori/rdma/README.md`. Resource creation, device discovery, and QP state
+   transitions are now proxyable. Option C (platform-internal RDMA first) remains a valid
+   sequencing choice while those land.
 1. [~] **Verbs-proxy policy engine** — structure BUILT (`policy.go`); as a default-deny uverbs-ioctl allowlist:
-   - [ ] GID pinning: force `sgid_index` to the tenant's GID on `get_context`/`modify_qp`/`create_ah`; reject others. (Fields in place; not active until the modify_qp path lands and a tenant GID is plumbed — Action Item 2.)
-   - [ ] `modify_qp` (RTR) rule: remote GID must be in the tenant's subnet/VLAN. (Blocked on the modify_qp path, still legacy `write()`.)
+   - [x] GID pinning: `modify_qp` on the RTR transition pins `sgid_index` to the tenant's GID (slice 2, `policy.checkModifyQP`, unit-tested). `get_context`/`create_ah` source-GID pinning still TODO. Active once a tenant GID is plumbed (Action Item 2).
+   - [x] `modify_qp` (RTR) rule: remote GID must be in the tenant's subnet/VLAN — implemented in slice 2 (the legacy `write()` modify_qp path is now forwarded, with this check gating it). Unit-tested; active once subnets are plumbed (Action Item 2).
    - [x] QP-type gate: reject `IBV_QPT_RAW_PACKET` and `create_flow` (DONE for the ioctl create path; the write() create path is refused wholesale). DC restriction + `create_ah` UD destination gating still TODO.
    - [x] MR caps: per-sandbox count cap implemented (total-bytes cap + destroy-decrement still TODO).
    - [x] mmap handler maps only the calling QP's doorbell/buffers (identity passthrough of the host fd).
-2. [ ] **Tenant→GID/VLAN mapping** — how the proxy learns "my tenant's GID" (pod spec / annotation / device assignment), and VLAN-per-tenant allocation.
+2. [ ] **Tenant→GID/VLAN mapping** (now the critical-path item: it switches the slice-2 GID
+   isolation from passthrough to active). The proxy already exposes `Policy.SetTenantGID(gidIndex, subnets)`; what remains is deciding how the sandbox learns "my tenant's GID index + subnet(s)" (pod spec / annotation / device assignment), the VLAN-per-tenant allocation, and calling `SetTenantGID` from the boot wiring.
 3. [ ] **Completeness review** — enumerate the uverbs ioctl + mmap surface; confirm unknown ioctls default-deny and no mmap backdoor reaches the device.
 4. [ ] **Document the gVisor-root caveat** in the tenant security model; get security sign-off on Option B as interim.
 5. [ ] **Record Option A migration triggers** (per-tenant VF/SF availability) and keep the policy engine portable to it.
