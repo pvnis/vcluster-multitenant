@@ -1,0 +1,92 @@
+# ADR-0003: GPU collective-communication observability (OpenMosaic / NCCL profiler) under Midori's multi-tenant model
+
+**Status:** Proposed
+**Date:** 2026-12-10
+**Deciders:** midori platform owners (GPU + observability), security sign-off
+**Scope:** Whether and how to adopt [OpenMosaic](https://openmosaic.ai) (repo `open-mosaic/mosaic`) — an NCCL collective-communication telemetry pipeline — on Midori. Covers gVisor fit, the multi-tenant deployment model, networking, and the RDMA-correlation opportunity. Builds on the tenant-identity + isolation model of [ADR-0001](ADR-0001-rdmaproxy-tenant-isolation.md) / [ADR-0002](ADR-0002-gpu-initiated-rdma-and-devx.md) and the gpucpd control plane. Not in scope: replacing Midori's existing Prometheus/Grafana; GPU scheduling (gpucpd already owns that).
+
+## Context
+
+Midori can see and enforce GPU **memory** (gpucpd via the gmem device) and **compute** (gpusched credits), but has **no visibility into the collective-communication layer**. On a cluster that deliberately shares ConnectX-6 VFs across tenants with **no per-tenant comms QoS** (the explicit open gap in ADR-0001), runs cross-node GPUDirect RDMA (proven 2026-12-09), and packs tensor-parallel inference onto HAMi-sliced GPUs, the comms layer is exactly where contention and misconfiguration hide — slow/ imbalanced all-reduce, P2P-vs-RDMA transport fallback, a noisy neighbour saturating the shared VF. Today none of that is measurable.
+
+OpenMosaic fills precisely that blind spot. What it actually is (verified against the repo, not just the docs):
+
+- **Data source — NCCL Profiler Plugin v4** (`profiler/`, `docs/docs/architecture.md`): a lightweight `.so` loaded into NCCL inside the workload process. It links **only the CUDA runtime** (`cudaGetDevice` / `cudaGetDeviceProperties` via `profiler_gpu_metadata.cc`) — **no NVML, no `/dev`, `/proc` or `/sys` access, no privilege** — and emits OpenTelemetry metrics over **OTLP/HTTP** to `NCCL_PROFILER_OTEL_TELEMETRY_ENDPOINT` (`profiler/telemetry_runtime.cc`). Metrics include per-collective bytes/time/count, per-rank-pair bytes/latency/rate, and per-channel transfer size/time/latency.
+- **Collector — Grafana Alloy**: receives OTLP (4317/gRPC, 4318/HTTP), `remote_write`s metrics to Mimir and forwards a copy to the pipeline-analyzer; also scrapes `mosaic.io/scrape: "true"` pods (`deployments/k8s/alloy-values.yaml`).
+- **Pipeline analyzer**: an ordinary (unprivileged — no `securityContext`/`hostPath`/`hostNetwork` in its chart) deployment + OTel-collector sidecar that reconstructs **pipeline-parallel topology** from the comms metrics, keyed on `hostname+uuid+pci` (`deployments/pipeline-analyzer/analyze_pipelines.py`).
+- **Backend — LGTM**: Mimir/Loki/Tempo + Grafana dashboards + recording rules. **Helm 3, no operator, no CRDs.** The quickstart runs everything in one `mosaic` namespace with **multi-tenancy, RBAC and NetworkPolicy entirely absent**, and **explicitly scopes multi-node RDMA out** (defers to Multus + SR-IOV, their issue #30). It warns it is "not recommended for production use."
+
+Two facts make the fit tractable: the only GPU-touching piece is the profiler `.so` **inside the tenant workload** (the backend is CPU-only), and **Mimir multi-tenancy is supported but merely disabled in the demo** (`mimir-values.yaml`: `multitenancy_enabled: false`, "clients do not send `X-Scope-OrgID`").
+
+## Decision (proposed)
+
+1. **Adopt the narrow, novel pieces; do not duplicate the stack.** Take the profiler plugin, the pipeline-analyzer, the recording rules and dashboards. **Do not** deploy Mimir/Loki/Tempo/Grafana fresh — point Alloy's `prometheus.remote_write` at Midori's existing Prometheus and render the dashboards in Midori's Grafana.
+2. **Run the collector/analyzer as a platform service with per-tenant scoping**, reusing two primitives Midori already has: the **platform-asserted tenant identity** (the OCI-annotation mechanism from ADR-0001) and the **per-tenant `prom-proxy`** scoping. A tenant's profiler telemetry is stamped with its tenant id and lands only in that tenant's metric scope.
+3. **Profiler is opt-in per workload**, userspace-only, requiring no change to the gVisor boundary.
+4. **Treat RDMA-correlated, per-tenant collective observability as the differentiator** — the thing OpenMosaic itself has not built and that Midori is uniquely positioned to.
+
+## Fit analysis
+
+### gVisor / runtime — low risk
+The profiler is CUDA-runtime queries + OTLP-over-network, both already proven under nvproxy/runsc (GPUDirect in ADR-0001; OTLP/HTTP egress in the MidoShell inference validation). No NVML (which would have been the risky dependency), no device files, no privilege. The backend is CPU-only and needs no GPU runtime at all — so the quickstart's assumption of the **NVIDIA GPU Operator** (device plugin + `nvidia` RuntimeClass) is a demo artifact we drop: Midori's **HAMi + gVisor** path already carries the only GPU workload that matters (the tenant's own). **Spike required** to confirm the v4 profiler loads and emits under runsc — the one genuine unknown.
+
+### Multi-tenancy — this is the real work (Midori's competency)
+The quickstart has none; adopting it means *we* supply it. Options below. The crux is tenant attribution: a single shared Alloy receiving OTLP from all tenants cannot tell them apart unless either (a) each tenant sends to a **per-tenant collector endpoint** that stamps the identity, or (b) the metrics already carry a trustworthy tenant label. Option (a) matches Midori's existing proxy-per-tenant shape and does not trust the workload to label itself honestly.
+
+### Networking — two already-solved shapes
+- Tenant workload → collector crosses the **default-deny platform-guard**, so it needs a scoped CiliumNetworkPolicy — **identical in shape to the open "tenant → prom-proxy access" item**. A per-tenant collector keeps the allow tight.
+- Set `NCCL_PROFILER_OTEL_TELEMETRY_ENDPOINT` to the collector's **ClusterIP, not a DNS name** — matching the MidoShell finding that by-name DNS breaks under gVisor+Cilium default-deny, and the proxy-by-ClusterIP convention already adopted.
+
+### Security / trust — neutral-to-positive
+Nothing in the deploy path is privileged. The profiler runs in-tenant and emits the tenant's *own* comms metadata — information the tenant already possesses — so it does not weaken the sandbox. The only real obligation is **no cross-tenant leakage in the store**, which the per-tenant scoping (and, if Mimir is kept, native `X-Scope-OrgID`) provides.
+
+## Options Considered
+
+### Option A: Platform-run backend, per-tenant-scoped collector *(recommended)*
+| Dimension | Assessment |
+|-----------|------------|
+| Complexity | Medium — build per-tenant collector + identity stamp + scoped CNP |
+| Cost | Low — reuse existing Prometheus/Grafana; collector is light |
+| Isolation | Strong — identity asserted by platform, scoped store, tight CNP |
+| Fit | High — mirrors prom-proxy + ADR-0001 identity exactly |
+
+Platform operates one analyzer + a per-tenant OTLP collector that stamps tenant id and remote-writes into that tenant's `prom-proxy`. **Pros:** one backend; reuses two existing primitives; tenant can't spoof identity. **Cons:** we build the per-tenant collector plumbing; cross-tenant topology (one job spanning tenants — not a Midori pattern) isn't represented.
+
+### Option B: Per-tenant in-vcluster install
+| Dimension | Assessment |
+|-----------|------------|
+| Complexity | High — full pipeline per tenant; vcluster→host telemetry crossing |
+| Cost | High — N copies of the stack |
+| Isolation | Strongest — nothing shared |
+| Fit | Medium — heavy; GPU workloads are host-synced so endpoint still crosses |
+
+A tenant helm-installs the pipeline in their own vcluster/namespace. **Pros:** cleanest blast radius; tenant owns it. **Cons:** N stacks; the GPU pods run host-side via the syncer, so the OTLP endpoint still has to cross vcluster→host; most tenants won't operate an LGTM stack.
+
+### Option C: Verbatim quickstart (single `mosaic` namespace, shared, no tenancy)
+**Rejected.** No tenant attribution, no RBAC/NetworkPolicy, duplicate LGTM stack; one tenant would see another's comms metrics. Incompatible with Midori's isolation posture. Useful only as the Phase-1 single-tenant spike on a drained node.
+
+## Trade-off Analysis
+
+The decisive axis is **tenant attribution trust**. Option C trusts nothing and leaks everything (shared store). Option B isolates by brute replication. Option A gets the same isolation as B at one-stack cost by reusing the platform-asserted identity Midori already mints for RDMA and the prom-proxy scoping it already enforces — i.e. the marginal new trusted component is small and of a kind we already operate. Keeping Mimir (with `multitenancy_enabled: true` + `X-Scope-OrgID`) is a viable variant of A, but remote-writing into the existing per-tenant Prometheus is lighter and avoids a second metrics system.
+
+## Consequences
+
+- **Easier:** diagnosing TP/pipeline imbalance, transport fallback, and — for the first time — making the shared-VF noisy-neighbour question from ADR-0001 *measurable* (a prerequisite to ever enforcing comms QoS).
+- **Harder / new surface:** a per-tenant collector is one more platform component to run and to cover with a CNP; the profiler adds a small per-collective CPU overhead in the hot path (must be measured, and kept opt-in).
+- **To revisit:** whether comms metrics should feed back into gpucpd (e.g. VF-saturation signal), and whether to upstream Midori's multi-tenant + RDMA work to OpenMosaic (their issue #30).
+
+## Action Items
+
+0. [ ] **Spike (1 workload, 1 drained node):** load the v4 profiler in a vLLM or NCCL micro-benchmark pod under **runsc + HAMi**, OTLP → a throwaway Alloy, confirm collective metrics flow and measure hot-path overhead. Resolves the one gVisor unknown. (Small.)
+1. [ ] **Backend decision:** wire Alloy `prometheus.remote_write` into Midori's existing Prometheus vs. standing up Mimir with `multitenancy_enabled: true`. Read `deployments/pipeline-analyzer/{analyze_pipelines,pipeline_server}.py` to confirm what the analyzer computes and what scrape surface it needs.
+2. [ ] **Tenancy (Option A):** per-tenant OTLP collector that stamps the platform-asserted tenant id and remote-writes to that tenant's `prom-proxy`; scoped CiliumNetworkPolicy mirroring the tenant→prom-proxy design; endpoint by **ClusterIP**.
+3. [ ] **Packaging:** decide how the profiler `.so` reaches tenant workloads (platform-maintained base image layer vs. an opt-in `NCCL_PROFILER_PLUGIN` + injected env; no webhook needed).
+4. [ ] **Dashboards + recording rules:** import into Midori's Grafana, scoped per tenant.
+5. [ ] **RDMA correlation (differentiator):** join collective metrics to the rdmaproxy tenant/QPN identity so per-tenant RDMA collective behaviour is visible — the capability OpenMosaic defers (their issue #30).
+
+## Open questions / unknowns to close before Phase 2
+
+- Does the pipeline-analyzer need cluster-wide scrape (RBAC) or only in-namespace? (Read the two Python files + its chart RBAC, if any.)
+- Exact profiler hot-path overhead under gVisor (Action Item 0).
+- Whether the v4 plugin interface matches the NCCL version shipped in Midori's tenant images.
+- Does any upstream subchart (mimir/loki/tempo/alloy) install CRDs or require privileges we haven't audited? (Only relevant if we keep the LGTM stack rather than reuse Prometheus.)
