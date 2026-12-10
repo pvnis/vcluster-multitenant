@@ -1,6 +1,6 @@
 # ADR-0003: GPU collective-communication observability (OpenMosaic / NCCL profiler) under Midori's multi-tenant model
 
-**Status:** Proposed
+**Status:** Proposed — Phase-0 spike validated 2026-12-10 (see "Phase-0 spike result")
 **Date:** 2026-12-10
 **Deciders:** midori platform owners (GPU + observability), security sign-off
 **Scope:** Whether and how to adopt [OpenMosaic](https://openmosaic.ai) (repo `open-mosaic/mosaic`) — an NCCL collective-communication telemetry pipeline — on Midori. Covers gVisor fit, the multi-tenant deployment model, networking, and the RDMA-correlation opportunity. Builds on the tenant-identity + isolation model of [ADR-0001](ADR-0001-rdmaproxy-tenant-isolation.md) / [ADR-0002](ADR-0002-gpu-initiated-rdma-and-devx.md) and the gpucpd control plane. Not in scope: replacing Midori's existing Prometheus/Grafana; GPU scheduling (gpucpd already owns that).
@@ -11,7 +11,7 @@ Midori can see and enforce GPU **memory** (gpucpd via the gmem device) and **com
 
 OpenMosaic fills precisely that blind spot. What it actually is (verified against the repo, not just the docs):
 
-- **Data source — NCCL Profiler Plugin v4** (`profiler/`, `docs/docs/architecture.md`): a lightweight `.so` loaded into NCCL inside the workload process. It links **only the CUDA runtime** (`cudaGetDevice` / `cudaGetDeviceProperties` via `profiler_gpu_metadata.cc`) — **no NVML, no `/dev`, `/proc` or `/sys` access, no privilege** — and emits OpenTelemetry metrics over **OTLP/HTTP** to `NCCL_PROFILER_OTEL_TELEMETRY_ENDPOINT` (`profiler/telemetry_runtime.cc`). Metrics include per-collective bytes/time/count, per-rank-pair bytes/latency/rate, and per-channel transfer size/time/latency.
+- **Data source — NCCL Profiler Plugin (v5)** (`profiler/`, `docs/docs/architecture.md`; loads as `otel-profiler (v5)` under the mosaic image's NCCL 2.32 — see Phase-0 spike): a lightweight `.so` loaded into NCCL inside the workload process. It links **only the CUDA runtime** (`cudaGetDevice` / `cudaGetDeviceProperties` via `profiler_gpu_metadata.cc`) — **no NVML, no `/dev`, `/proc` or `/sys` access, no privilege** — and emits OpenTelemetry metrics over **OTLP/HTTP** to `NCCL_PROFILER_OTEL_TELEMETRY_ENDPOINT` (`profiler/telemetry_runtime.cc`). Metrics include per-collective bytes/time/count, per-rank-pair bytes/latency/rate, and per-channel transfer size/time/latency.
 - **Collector — Grafana Alloy**: receives OTLP (4317/gRPC, 4318/HTTP), `remote_write`s metrics to Mimir and forwards a copy to the pipeline-analyzer; also scrapes `mosaic.io/scrape: "true"` pods (`deployments/k8s/alloy-values.yaml`).
 - **Pipeline analyzer**: an ordinary (unprivileged — no `securityContext`/`hostPath`/`hostNetwork` in its chart) deployment + OTel-collector sidecar that reconstructs **pipeline-parallel topology** from the comms metrics, keyed on `hostname+uuid+pci` (`deployments/pipeline-analyzer/analyze_pipelines.py`).
 - **Backend — LGTM**: Mimir/Loki/Tempo + Grafana dashboards + recording rules. **Helm 3, no operator, no CRDs.** The quickstart runs everything in one `mosaic` namespace with **multi-tenancy, RBAC and NetworkPolicy entirely absent**, and **explicitly scopes multi-node RDMA out** (defers to Multus + SR-IOV, their issue #30). It warns it is "not recommended for production use."
@@ -28,7 +28,7 @@ Two facts make the fit tractable: the only GPU-touching piece is the profiler `.
 ## Fit analysis
 
 ### gVisor / runtime — low risk
-The profiler is CUDA-runtime queries + OTLP-over-network, both already proven under nvproxy/runsc (GPUDirect in ADR-0001; OTLP/HTTP egress in the MidoShell inference validation). No NVML (which would have been the risky dependency), no device files, no privilege. The backend is CPU-only and needs no GPU runtime at all — so the quickstart's assumption of the **NVIDIA GPU Operator** (device plugin + `nvidia` RuntimeClass) is a demo artifact we drop: Midori's **HAMi + gVisor** path already carries the only GPU workload that matters (the tenant's own). **Spike required** to confirm the v4 profiler loads and emits under runsc — the one genuine unknown.
+The profiler is CUDA-runtime queries + OTLP-over-network, both already proven under nvproxy/runsc (GPUDirect in ADR-0001; OTLP/HTTP egress in the MidoShell inference validation). No NVML (which would have been the risky dependency), no device files, no privilege. The backend is CPU-only and needs no GPU runtime at all — so the quickstart's assumption of the **NVIDIA GPU Operator** (device plugin + `nvidia` RuntimeClass) is a demo artifact we drop: Midori's **HAMi + gVisor** path already carries the only GPU workload that matters (the tenant's own). **Spike done (2026-12-10): confirmed** — the v5 profiler loads and emits full collective metrics under runsc+nvproxy at ~0.1% hot-path overhead (see "Phase-0 spike result").
 
 ### Multi-tenancy — this is the real work (Midori's competency)
 The quickstart has none; adopting it means *we* supply it. Options below. The crux is tenant attribution: a single shared Alloy receiving OTLP from all tenants cannot tell them apart unless either (a) each tenant sends to a **per-tenant collector endpoint** that stamps the identity, or (b) the metrics already carry a trustworthy tenant label. Option (a) matches Midori's existing proxy-per-tenant shape and does not trust the workload to label itself honestly.
@@ -39,6 +39,17 @@ The quickstart has none; adopting it means *we* supply it. Options below. The cr
 
 ### Security / trust — neutral-to-positive
 Nothing in the deploy path is privileged. The profiler runs in-tenant and emits the tenant's *own* comms metadata — information the tenant already possesses — so it does not weaken the sandbox. The only real obligation is **no cross-tenant leakage in the store**, which the per-tenant scoping (and, if Mimir is kept, native `X-Scope-OrgID`) provides.
+
+## Phase-0 spike result (2026-12-10) — Action Item 0
+
+Ran a real 2-GPU **cross-node** NCCL all-reduce (64 MB fp32 × 200 iters) with `openmosaic/mosaic-vllm:latest` (CUDA 12.9.1, NCCL 2.32.3), rank0 on `midori-nv-0` (GPU `03d2…`), rank1 on `midori-nv-1` (GPU `4ce9…`), **both `runtimeClassName: gvisor` + HAMi slices**, OTLP → a throwaway `otel/opentelemetry-collector`. Result — **all four unknowns closed, Option A's gVisor assumptions validated**:
+
+- **Profiler loads under runsc+nvproxy:** NCCL logs `PROFILER/Plugin: Loaded otel-profiler (v5)` from the baked `/usr/local/plugins/lib/libnccl-profiler-otel.so`; it reads GPU UUID/PCI via the CUDA runtime, no NVML/privilege — exactly as the fit analysis predicted. (The plugin is **v5** under NCCL 2.32, not v4.)
+- **Cross-node NCCL works under gVisor + Cilium default-deny:** `nranks 2 nNodes 2 Using network Socket` with a scoped CNP allowing intra-namespace traffic + DNS (IB disabled; TCP transport, no RDMA on these pods).
+- **Metrics flow end-to-end:** all **10 `nccl_profiler_*` families** (collective/rank/transfer) reached the collector over **OTLP/HTTP to the collector ClusterIP:4318** (by-ClusterIP, per the networking decision; a standalone egress probe from the sandbox returned HTTP 200). Datapoints carry per-GPU/per-rank attribution — `gpu_uuid`, `hostname`, `local_rank`, `comm_type=COLLECTIVE`, `comm_nranks` — the exact keys the pipeline-analyzer and the RDMA-correlation differentiator need.
+- **Hot-path overhead negligible:** baseline `1116.224` ms/iter vs. with-profiler `1117.408` ms/iter = **+1.18 ms ≈ 0.1%** (the ~1.1 s/iter is TCP-socket bandwidth with no RDMA, not profiler cost).
+
+Not covered by the spike (deferred to Phase 2 as planned): multi-tenant attribution/scoping (Action Items 1–2), the analyzer's scrape/RBAC surface, and RDMA-transport correlation (Action Item 5).
 
 ## Options Considered
 
@@ -77,7 +88,7 @@ The decisive axis is **tenant attribution trust**. Option C trusts nothing and l
 
 ## Action Items
 
-0. [ ] **Spike (1 workload, 1 drained node):** load the v4 profiler in a vLLM or NCCL micro-benchmark pod under **runsc + HAMi**, OTLP → a throwaway Alloy, confirm collective metrics flow and measure hot-path overhead. Resolves the one gVisor unknown. (Small.)
+0. [x] **Spike — DONE 2026-12-10.** Loaded the profiler (v5) in a 2-GPU cross-node NCCL all-reduce under **runsc + HAMi**, OTLP → a throwaway OTel collector: all 10 collective-metric families flowed with per-GPU attribution, hot-path overhead ≈ 0.1%. gVisor unknown resolved. See "Phase-0 spike result".
 1. [ ] **Backend decision:** wire Alloy `prometheus.remote_write` into Midori's existing Prometheus vs. standing up Mimir with `multitenancy_enabled: true`. Read `deployments/pipeline-analyzer/{analyze_pipelines,pipeline_server}.py` to confirm what the analyzer computes and what scrape surface it needs.
 2. [ ] **Tenancy (Option A):** per-tenant OTLP collector that stamps the platform-asserted tenant id and remote-writes to that tenant's `prom-proxy`; scoped CiliumNetworkPolicy mirroring the tenant→prom-proxy design; endpoint by **ClusterIP**.
 3. [ ] **Packaging:** decide how the profiler `.so` reaches tenant workloads (platform-maintained base image layer vs. an opt-in `NCCL_PROFILER_PLUGIN` + injected env; no webhook needed).
@@ -87,6 +98,6 @@ The decisive axis is **tenant attribution trust**. Option C trusts nothing and l
 ## Open questions / unknowns to close before Phase 2
 
 - Does the pipeline-analyzer need cluster-wide scrape (RBAC) or only in-namespace? (Read the two Python files + its chart RBAC, if any.)
-- Exact profiler hot-path overhead under gVisor (Action Item 0).
-- Whether the v4 plugin interface matches the NCCL version shipped in Midori's tenant images.
+- ~~Exact profiler hot-path overhead under gVisor~~ — **closed: ≈0.1%** (Phase-0 spike, Action Item 0).
+- ~~Whether the plugin interface matches the NCCL version shipped in Midori's tenant images~~ — **closed: profiler v5 loads cleanly under NCCL 2.32.3** (mosaic image, Phase-0 spike). Still verify for any non-mosaic tenant image bundling a different NCCL.
 - Does any upstream subchart (mimir/loki/tempo/alloy) install CRDs or require privileges we haven't audited? (Only relevant if we keep the LGTM stack rather than reuse Prometheus.)
