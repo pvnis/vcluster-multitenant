@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fetch-qwen15
+  namespace: bench-gpucpd
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: fetch
+          image: python:3.11-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              echo "installing huggingface_hub..."
+              pip install --quiet --no-cache-dir "huggingface_hub[hf_transfer]"
+              export HF_HUB_ENABLE_HF_TRANSFER=1
+              if [ -f /models/qwen15/config.json ]; then
+                echo "model already present, skipping"; exit 0
+              fi
+              echo "downloading Qwen/Qwen2.5-1.5B-Instruct ..."
+              python - <<'PY'
+              from huggingface_hub import snapshot_download
+              p = snapshot_download(
+                  "Qwen/Qwen2.5-1.5B-Instruct",
+                  local_dir="/models/qwen15",
+                  allow_patterns=["*.json","*.safetensors","*.txt","tokenizer*","vocab*","merges*"],
+              )
+              print("downloaded to", p)
+              PY
+              echo "=== staged files ==="; ls -la /models/qwen15 | head -30
+          volumeMounts:
+            - name: model
+              mountPath: /models
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: qwen15-model
