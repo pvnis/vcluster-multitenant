@@ -1,0 +1,109 @@
+# Two vLLM Qwen2.5-1.5B servers pinned to GPU-4ce9082e on midori-nv-1.
+# Equal HAMi gpucores (30) so HAMi cannot itself create an asymmetry; the ONLY
+# asymmetry is the gpucpd weight via dev.gvisor.flag.nvproxy-gpu-weight.
+# vllm-a weight 3, vllm-b weight 1. Deployed once (Recreate) to avoid the slow
+# gVisor startup being repeated. research-batch (40c demo burner) shares the
+# card as constant background across all scenarios.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vllm-a, namespace: bench-gpucpd}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: vllm-a}}
+  template:
+    metadata:
+      labels: {app: vllm-a}
+      annotations:
+        nvidia.com/use-gpuuuid: "GPU-4ce9082e-c19f-c259-3101-1a12778ffe97"
+        dev.gvisor.flag.nvproxy-gpu-weight: "3"
+        dev.gvisor.flag.nvproxy-gpu-memory-limit: "16777216000"
+    spec:
+      tolerations: [{operator: Exists}]
+      runtimeClassName: gvisor
+      nodeSelector: {kubernetes.io/hostname: midori-nv-1}
+      enableServiceLinks: false
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+          command: ["/bin/sh","-c"]
+          args:
+            - >
+              exec vllm serve /mnt/models/qwen15 --served-model-name qwen15 --port 8000
+              --gpu-memory-utilization 0.7 --max-model-len 16384 --max-num-seqs 256
+              --enforce-eager --disable-uvicorn-access-log
+          ports: [{containerPort: 8000}]
+          resources:
+            limits: {nvidia.com/gpu: 1, nvidia.com/gpumem: 16000, nvidia.com/gpucores: 50}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 180
+          volumeMounts:
+            - {name: model, mountPath: /mnt/models, readOnly: true}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: model
+          persistentVolumeClaim: {claimName: qwen15-model}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vllm-a, namespace: bench-gpucpd}
+spec:
+  selector: {app: vllm-a}
+  ports: [{port: 8000, targetPort: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vllm-b, namespace: bench-gpucpd}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: vllm-b}}
+  template:
+    metadata:
+      labels: {app: vllm-b}
+      annotations:
+        nvidia.com/use-gpuuuid: "GPU-4ce9082e-c19f-c259-3101-1a12778ffe97"
+        dev.gvisor.flag.nvproxy-gpu-weight: "1"
+        dev.gvisor.flag.nvproxy-gpu-memory-limit: "16777216000"
+    spec:
+      tolerations: [{operator: Exists}]
+      runtimeClassName: gvisor
+      nodeSelector: {kubernetes.io/hostname: midori-nv-1}
+      enableServiceLinks: false
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+          command: ["/bin/sh","-c"]
+          args:
+            - >
+              exec vllm serve /mnt/models/qwen15 --served-model-name qwen15 --port 8000
+              --gpu-memory-utilization 0.7 --max-model-len 16384 --max-num-seqs 256
+              --enforce-eager --disable-uvicorn-access-log
+          ports: [{containerPort: 8000}]
+          resources:
+            limits: {nvidia.com/gpu: 1, nvidia.com/gpumem: 16000, nvidia.com/gpucores: 50}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 180
+          volumeMounts:
+            - {name: model, mountPath: /mnt/models, readOnly: true}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: model
+          persistentVolumeClaim: {claimName: qwen15-model}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vllm-b, namespace: bench-gpucpd}
+spec:
+  selector: {app: vllm-b}
+  ports: [{port: 8000, targetPort: 8000}]

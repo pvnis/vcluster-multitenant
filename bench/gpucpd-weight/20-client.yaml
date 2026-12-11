@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bench-client
+  namespace: bench-gpucpd
+  labels: {app: bench-client}
+spec:
+  nodeSelector: {kubernetes.io/hostname: midori-amd-0}
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: client
+      image: python:3.11-slim
+      command: ["/bin/sh","-c","pip install --quiet --no-cache-dir aiohttp && echo READY && sleep infinity"]
+      volumeMounts: [{name: bench, mountPath: /bench}]
+  volumes:
+    - name: bench
+      configMap: {name: bench-client}
