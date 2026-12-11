@@ -1,0 +1,48 @@
+# Tenant -> collector reachability (ADR-0003, security-sensitive).
+#
+# platform-guard (a CiliumClusterwideNetworkPolicy) has no default-deny; its
+# only rule is an ingressDeny blocking tenant-labeled pods from reaching any
+# platform pod. It ALREADY excludes `app: s3-gateway` and `app: model-broker`
+# from that deny -- the established Midori pattern for a platform service that
+# tenants are allowed to reach. We add our collector to that same exclusion so a
+# tenant's profiler can push OTLP to it.
+#
+# Cilium deny-precedence note: a deny rule cannot be overridden by an allow, so
+# we CANNOT open this with an additive allow policy -- platform-guard itself must
+# stop selecting the collector. Hence the patch below (not a separate allow).
+#
+# STEP 1 (manual, gated) -- exclude the collector app from platform-guard:
+#
+#   kubectl patch ciliumclusterwidenetworkpolicy platform-guard --type=json -p \
+#     '[{"op":"replace","path":"/spec/endpointSelector/matchExpressions/2/values",
+#        "value":["s3-gateway","model-broker","om-otlp-collector"]}]'
+#
+#   (matchExpressions[2] is the `app NotIn [...]` clause; verify index first with:
+#    kubectl get ccnp platform-guard -o jsonpath='{.spec.endpointSelector.matchExpressions}')
+#
+# STEP 2 -- this CNP re-imposes per-tenant restriction. Once platform-guard no
+# longer denies the collector, the collector would be reachable by ANY tenant
+# (no default-deny anywhere). This policy puts the collector back into
+# ingress-default-deny and allows ONLY its own tenant's namespace. One per tenant.
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: om-collector-ingress-tenant-demo-research
+  namespace: observability
+spec:
+  endpointSelector:
+    matchLabels:
+      app: om-otlp-collector
+      mosaic.io/tenant: tenant-demo-research
+  enableDefaultDeny:
+    ingress: true      # deny all ingress to the collector except the rule below
+    egress: false      # leave egress (to Prometheus) governed by platform defaults
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.cilium.k8s.namespace.labels.tenant: tenant-demo-research
+      toPorts:
+        - ports:
+            - { port: "4318", protocol: TCP }
+            - { port: "4317", protocol: TCP }

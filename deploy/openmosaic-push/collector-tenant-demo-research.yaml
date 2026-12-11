@@ -1,0 +1,113 @@
+# OpenMosaic per-tenant OTLP collector (ADR-0003 Action Items 1-2).
+#
+# Role: receive the NCCL profiler's OTLP push from ONE tenant's workloads,
+# stamp the platform-asserted tenant identity as the `namespace` label, and
+# remote-write into Midori's shared kube-prometheus Prometheus. The existing
+# per-tenant prom-label-proxy (--label=namespace --label-value=tenant-<name>)
+# then scopes reads, so a tenant sees only its own nccl_profiler_* series.
+#
+# Runs as a PLATFORM pod (observability ns, no `tenant` namespace label) so its
+# remote-write to Prometheus is platform->platform (allowed by platform-guard).
+# Tenant->collector reachability is handled separately (see reachability.yaml):
+# platform-guard's blanket tenant-ingress deny must be opened for this app, the
+# same way `s3-gateway` / `model-broker` already are.
+#
+# This file is the concrete instance for tenant-demo-research. For another
+# tenant, copy it and substitute the two TENANT markers.
+#
+# IMPORTANT: uses otel/opentelemetry-collector-CONTRIB — the prometheusremotewrite
+# exporter is not in the core collector image.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: om-collector-config-tenant-demo-research
+  namespace: observability
+  labels:
+    app: om-otlp-collector
+    mosaic.io/tenant: tenant-demo-research
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+          grpc:
+            endpoint: 0.0.0.0:4317
+    processors:
+      # Stamp the platform-asserted tenant identity. The value is fixed by the
+      # platform at deploy time (one collector per tenant) and is NOT taken from
+      # anything the workload sends -> the tenant cannot spoof another's label.
+      attributes/stamp-tenant:
+        actions:
+          - key: namespace
+            value: tenant-demo-research
+            action: upsert
+      batch: {}
+    exporters:
+      prometheusremotewrite:
+        endpoint: http://kps-kube-prometheus-stack-prometheus.observability.svc:9090/api/v1/write
+        add_metric_suffixes: false   # keep exact nccl_profiler_* names
+        resource_to_telemetry_conversion:
+          enabled: true              # promote resource attrs to labels too
+      debug:
+        verbosity: basic
+    service:
+      pipelines:
+        metrics:
+          receivers: [otlp]
+          processors: [attributes/stamp-tenant, batch]
+          exporters: [prometheusremotewrite, debug]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: om-collector-tenant-demo-research
+  namespace: observability
+  labels:
+    app: om-otlp-collector
+    mosaic.io/tenant: tenant-demo-research
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: om-otlp-collector
+      mosaic.io/tenant: tenant-demo-research
+  template:
+    metadata:
+      labels:
+        app: om-otlp-collector
+        mosaic.io/tenant: tenant-demo-research
+    spec:
+      containers:
+        - name: collector
+          image: otel/opentelemetry-collector-contrib:latest  # pin a digest before prod
+          args: ["--config=/etc/otel/config.yaml"]
+          ports:
+            - { name: otlp-http, containerPort: 4318 }
+            - { name: otlp-grpc, containerPort: 4317 }
+          volumeMounts:
+            - { name: config, mountPath: /etc/otel }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+      volumes:
+        - name: config
+          configMap:
+            name: om-collector-config-tenant-demo-research
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: om-collector-tenant-demo-research
+  namespace: observability
+  labels:
+    app: om-otlp-collector
+    mosaic.io/tenant: tenant-demo-research
+spec:
+  selector:
+    app: om-otlp-collector
+    mosaic.io/tenant: tenant-demo-research
+  ports:
+    - { name: otlp-http, port: 4318, targetPort: 4318 }
+    - { name: otlp-grpc, port: 4317, targetPort: 4317 }
