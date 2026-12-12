@@ -1,6 +1,6 @@
 # ADR-0003: GPU collective-communication observability (OpenMosaic / NCCL profiler) under Midori's multi-tenant model
 
-**Status:** Proposed — Phase-0 spike validated 2026-12-10 (see "Phase-0 spike result")
+**Status:** Proposed — Phase-0 spike validated 2026-12-10; Phase-1 RDMA-transport run validated 2026-12-12 (see "Phase-0 spike result" and "Phase-1 result")
 **Date:** 2026-12-10
 **Deciders:** midori platform owners (GPU + observability), security sign-off
 **Scope:** Whether and how to adopt [OpenMosaic](https://openmosaic.ai) (repo `open-mosaic/mosaic`) — an NCCL collective-communication telemetry pipeline — on Midori. Covers gVisor fit, the multi-tenant deployment model, networking, and the RDMA-correlation opportunity. Builds on the tenant-identity + isolation model of [ADR-0001](ADR-0001-rdmaproxy-tenant-isolation.md) / [ADR-0002](ADR-0002-gpu-initiated-rdma-and-devx.md) and the gpucpd control plane. Not in scope: replacing Midori's existing Prometheus/Grafana; GPU scheduling (gpucpd already owns that).
@@ -51,6 +51,14 @@ Ran a real 2-GPU **cross-node** NCCL all-reduce (64 MB fp32 × 200 iters) with `
 
 Not covered by the spike (deferred to Phase 2 as planned): multi-tenant attribution/scoping (Action Items 1–2), the analyzer's scrape/RBAC surface, and RDMA-transport correlation (Action Item 5).
 
+## Phase-1 result (2026-12-12) — RDMA transport + per-tenant pipeline to Prometheus
+
+Re-ran the cross-node NCCL all-reduce on the **real RoCEv2 RDMA path** (not the Phase-0 TCP socket) with the per-tenant collector wired to Midori's existing Prometheus — the two pieces Phase-0 explicitly left out. Same image, both pods `runtimeClassName: gvisor` + HAMi, rank0 on `midori-nv-0` (`NCCL_IB_HCA=mlx5_0`), rank1 on `midori-nv-1` (`NCCL_IB_HCA=rocep0s7`), `rdma/hca_shared` on each, OTLP → per-tenant collector **by ClusterIP**:4318 → `remote_write` into kube-prometheus-stack (`enableRemoteWriteReceiver: true`).
+
+- **NCCL chose RDMA under gVisor:** logs show `NET/IB: mlx5_0:uverbs0:1/RoCE provider=Mlx5 speed=100000`, `Using network IB` (not Socket), QPs created (`qp_num=228`), and — critically — **`GPU Direct RDMA Enabled for HCA 0 'mlx5_0'`**. The rdmaproxy verbs path + GPUDirect both work for real collective comms through runsc, closing the "does NCCL actually run over the gVisor RDMA path" question (previously only `ibv_devinfo` was proven).
+- **Telemetry flows over the RDMA path to Prometheus:** the v5 profiler (`Loaded otel-profiler (v5)`) emitted to the collector (`metrics: 10, data points: 18` per 5s window); **all 26 `nccl_profiler_*` series are live and queryable in Prometheus**, stamped `namespace=tenant-demo-research` by the collector's identity transform — closing Action Item 2's collector plumbing and Action Item 1's remote-write-into-existing-Prometheus question (receiver already enabled; no Mimir needed). This is the "per-tenant comms telemetry over RDMA" capability — ADR-0001's shared-VF noisy-neighbour question is now **measurable at the comms layer** (Consequences §1), the prerequisite for ever enforcing comms QoS.
+- **Gotchas for Phase 2:** (a) the OTEL profiler needs **2× window-timeout (≈10s) of sustained collective activity to clear stabilization before it emits** — short jobs flush nothing; drive a ≥30s sustained window or lower the window timeout. (b) nv-1 was near-full from the live overcommit demo (10 cores / ~17 GB free across 2×A6000), so rank1 ran on a **5-gpucore** HAMi slice — that SM time-slice cap, *not* the fabric, dominated busbw (~0.4–1 GB/s); do not read these as fabric numbers (the clean RDMA fabric baseline is [[rdma-perf-qos-baseline]]: ~97.9 Gb/s). (c) series arrive with thin labels (`job=unknown_service`, only `namespace`) — the per-collective/algorithm/transport attributes the analyzer and the AI-5 QPN join need are profiler **resource attributes** that the collector must promote to labels; wire this in Action Item 2/5.
+
 ## Options Considered
 
 ### Option A: Platform-run backend, per-tenant-scoped collector *(recommended)*
@@ -89,11 +97,11 @@ The decisive axis is **tenant attribution trust**. Option C trusts nothing and l
 ## Action Items
 
 0. [x] **Spike — DONE 2026-12-10.** Loaded the profiler (v5) in a 2-GPU cross-node NCCL all-reduce under **runsc + HAMi**, OTLP → a throwaway OTel collector: all 10 collective-metric families flowed with per-GPU attribution, hot-path overhead ≈ 0.1%. gVisor unknown resolved. See "Phase-0 spike result".
-1. [ ] **Backend decision:** wire Alloy `prometheus.remote_write` into Midori's existing Prometheus vs. standing up Mimir with `multitenancy_enabled: true`. Read `deployments/pipeline-analyzer/{analyze_pipelines,pipeline_server}.py` to confirm what the analyzer computes and what scrape surface it needs.
-2. [ ] **Tenancy (Option A):** per-tenant OTLP collector that stamps the platform-asserted tenant id and remote-writes to that tenant's `prom-proxy`; scoped CiliumNetworkPolicy mirroring the tenant→prom-proxy design; endpoint by **ClusterIP**.
+1. [x] **Backend decision — DONE 2026-12-12 (Phase-1):** remote-write into Midori's existing kube-prometheus-stack (`enableRemoteWriteReceiver: true` already set); no Mimir. All 26 `nccl_profiler_*` series land and query cleanly. Still to do: read `deployments/pipeline-analyzer/{analyze_pipelines,pipeline_server}.py` to confirm the analyzer's compute + scrape surface.
+2. [~] **Tenancy (Option A) — collector built + proven 2026-12-12 (Phase-1):** per-tenant OTLP collector stamps `namespace=<tenant>` and remote-writes to Prometheus; validated end-to-end over RDMA. Remaining: remote-write target to the tenant's own `prom-proxy` (not the shared Prometheus), the scoped CiliumNetworkPolicy (the reachability patch exists but was not applied — default-ns test pods needed no CNP), and promoting profiler resource-attributes to Prometheus labels (today only `namespace` survives; `job=unknown_service`).
 3. [ ] **Packaging:** decide how the profiler `.so` reaches tenant workloads (platform-maintained base image layer vs. an opt-in `NCCL_PROFILER_PLUGIN` + injected env; no webhook needed).
 4. [ ] **Dashboards + recording rules:** import into Midori's Grafana, scoped per tenant.
-5. [ ] **RDMA correlation (differentiator):** join collective metrics to the rdmaproxy tenant/QPN identity so per-tenant RDMA collective behaviour is visible — the capability OpenMosaic defers (their issue #30).
+5. [~] **RDMA correlation (differentiator) — transport leg proven 2026-12-12 (Phase-1):** collective metrics now flow while NCCL runs over the real RoCE/GPUDirect path under gVisor, so the comms side of the join exists. Remaining: emit the per-collective/transport attributes as labels, and join to the rdmaproxy tenant/QPN identity so per-tenant RDMA collective behaviour is visible — the capability OpenMosaic defers (their issue #30). A clean noisy-neighbour comms-correlation run needs an unthrottled rank1 (free a GPU slice on nv-1) + the label promotion first.
 
 ## Open questions / unknowns to close before Phase 2
 

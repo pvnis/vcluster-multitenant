@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: Pod
+metadata: { name: nccl-rank0, namespace: default, labels: { app: nccl-rank0 } }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-0 }
+  containers:
+    - name: nccl
+      image: docker.io/openmosaic/mosaic-vllm:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash","-lc"]
+      args: ["python3 /work/allreduce.py"]
+      ports: [{ containerPort: 29500 }]
+      env:
+        - { name: RANK, value: "0" }
+        - { name: WORLD_SIZE, value: "2" }
+        - { name: MASTER_ADDR, value: "10.43.68.87" }
+        - { name: MASTER_PORT, value: "29500" }
+        - { name: NCCL_DEBUG, value: "INFO" }
+        - { name: NCCL_DEBUG_SUBSYS, value: "INIT,NET,ENV" }
+        - { name: NCCL_PROFILER_PLUGIN, value: "otel" }
+        - { name: NCCL_PROFILER_OTEL_TELEMETRY_ENDPOINT, value: "http://10.43.219.24:4318" }
+        - { name: NCCL_IB_DISABLE, value: "0" }
+        - { name: NCCL_SOCKET_IFNAME, value: "eth0" }
+        - { name: NCCL_IB_HCA, value: "mlx5_0" }
+        - { name: NCCL_IB_GID_INDEX, value: "7" }
+      volumeMounts: [{ name: script, mountPath: /work }]
+      resources:
+        limits: { nvidia.com/gpu: 1, nvidia.com/gpumem: 8000, nvidia.com/gpucores: 30, rdma/hca_shared: 1 }
+  volumes: [{ name: script, configMap: { name: nccl-allreduce-script } }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: nccl-rank1, namespace: default, labels: { app: nccl-rank1 } }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-1 }
+  containers:
+    - name: nccl
+      image: docker.io/openmosaic/mosaic-vllm:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash","-lc"]
+      args: ["python3 /work/allreduce.py"]
+      env:
+        - { name: RANK, value: "1" }
+        - { name: WORLD_SIZE, value: "2" }
+        - { name: MASTER_ADDR, value: "10.43.68.87" }
+        - { name: MASTER_PORT, value: "29500" }
+        - { name: NCCL_DEBUG, value: "INFO" }
+        - { name: NCCL_DEBUG_SUBSYS, value: "INIT,NET,ENV" }
+        - { name: NCCL_PROFILER_PLUGIN, value: "otel" }
+        - { name: NCCL_PROFILER_OTEL_TELEMETRY_ENDPOINT, value: "http://10.43.219.24:4318" }
+        - { name: NCCL_IB_DISABLE, value: "0" }
+        - { name: NCCL_SOCKET_IFNAME, value: "eth0" }
+        - { name: NCCL_IB_HCA, value: "rocep0s7" }
+        - { name: NCCL_IB_GID_INDEX, value: "9" }
+      volumeMounts: [{ name: script, mountPath: /work }]
+      resources:
+        limits: { nvidia.com/gpu: 1, nvidia.com/gpumem: 8000, nvidia.com/gpucores: 30, rdma/hca_shared: 1 }
+  volumes: [{ name: script, configMap: { name: nccl-allreduce-script } }]

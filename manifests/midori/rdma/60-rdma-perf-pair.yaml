@@ -1,0 +1,30 @@
+# RDMA fabric baseline (ADR-0003 Action Item 5 prep): two gVisor sandboxes, one
+# per GPU node, each with the shared RDMA VF (rdma/hca_shared), running the
+# perftest suite (ib_write_bw / ib_write_lat / ib_send_lat) over cross-node
+# RoCEv2 on the ConnectX-6 VF (VLAN .106, 10.100.0.110 <-> 10.100.0.111).
+# No dev.gvisor.rdma.tenant annotation => single-tenant passthrough (baseline).
+apiVersion: v1
+kind: Pod
+metadata: { name: rdma-pf-nv0, namespace: default }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-0 }
+  containers:
+    - name: pf
+      image: registry.midori/perftest:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: rdma-pf-nv1, namespace: default }
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  nodeSelector: { kubernetes.io/hostname: midori-nv-1 }
+  containers:
+    - name: pf
+      image: registry.midori/perftest:latest
+      command: ["sleep", "infinity"]
+      resources: { limits: { rdma/hca_shared: 1 } }
