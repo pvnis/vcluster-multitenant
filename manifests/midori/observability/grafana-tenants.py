@@ -74,6 +74,12 @@ def ensure_tenant(g, tenant, password):
     upsert_datasource(g, org, {
         "name": "Prometheus", "uid": "prom", "type": "prometheus", "access": "proxy", "isDefault": True,
         "url": f"http://prom-proxy-{tenant}.observability.svc:8080"})
+    # Storage-isolated metrics via Mimir (ADR-0004), reached through the
+    # per-tenant mimir-proxy (sets X-Scope-OrgID and overwrites any inbound
+    # header). Non-default during the dual-run soak beside prom-label-proxy.
+    upsert_datasource(g, org, {
+        "name": "Mimir", "uid": "mimir", "type": "prometheus", "access": "proxy",
+        "url": f"http://mimir-proxy-{tenant}.observability.svc:8080"})
     upsert_datasource(g, org, {
         "name": "Loki", "uid": "loki", "type": "loki", "access": "proxy",
         "url": "http://loki.observability.svc:3100",

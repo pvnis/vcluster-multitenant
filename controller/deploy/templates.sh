@@ -14,6 +14,7 @@ kubectl create configmap tenant-templates -n tenant-system --dry-run=client -o y
   --from-file=tenant-s3-allow.yaml="$R/manifests/midori/tenant-s3-allow.yaml" \
   --from-file=tenant-scrape-allow.yaml="$R/manifests/midori/observability/tenant-scrape-allow.yaml" \
   --from-file=tenant-prom-proxy.yaml="$R/manifests/midori/observability/tenant-prom-proxy.yaml" \
+  --from-file=tenant-mimir-proxy.yaml="$R/manifests/midori/observability/tenant-mimir-proxy.yaml" \
   --from-file=gateway-ingress.yaml="$R/manifests/midori/phoenix/gateway-ingress.yaml" \
   --from-file=model-provider.yaml="$R/manifests/midori/model-provider.yaml" \
   --from-file=model-consumer.yaml="$R/manifests/midori/model-consumer.yaml" \

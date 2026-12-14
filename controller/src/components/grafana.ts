@@ -48,6 +48,13 @@ class Grafana {
 const datasources = (tenant: string) => [
   { name: 'Prometheus', uid: 'prom', type: 'prometheus', access: 'proxy', isDefault: true,
     url: `http://prom-proxy-${tenant}.observability.svc:8080` },
+  // Storage-isolated metrics via Mimir (ADR-0004). Reached through the
+  // per-tenant mimir-proxy, which sets X-Scope-OrgID: <tenant> and overwrites
+  // any inbound header. Added non-default alongside Prometheus for the
+  // dual-run soak; once parity is confirmed this becomes default and the
+  // prom-label-proxy datasource above is retired.
+  { name: 'Mimir', uid: 'mimir', type: 'prometheus', access: 'proxy',
+    url: `http://mimir-proxy-${tenant}.observability.svc:8080` },
   { name: 'Loki', uid: 'loki', type: 'loki', access: 'proxy', url: 'http://loki.observability.svc:3100',
     jsonData: { httpHeaderName1: 'X-Scope-OrgID' } },
 ];

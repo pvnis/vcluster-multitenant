@@ -7,6 +7,7 @@ import { Kube } from './kube.ts';
 import { Templates } from './templates.ts';
 import { reconcileTenant } from './reconcile.ts';
 import { reconcileAdminLoki } from './components/grafana.ts';
+import { reconcileMetricsRemoteWrite } from './components/metrics.ts';
 import { WorkQueue } from './workqueue.ts';
 import { GROUP, PLURAL, VERSION, type Tenant } from './types.ts';
 
@@ -46,7 +47,9 @@ async function globals(): Promise<void> {
     const exists = await kube.read({ apiVersion: 'v1', kind: 'Secret',
       metadata: { name: 'grafana-datasource-loki-admin', namespace: 'observability' } });
     if (!exists && !all.some((t) => t.spec?.management === 'Manage')) return;
-    await reconcileAdminLoki(kube, all.map((t) => t.metadata!.name!).filter(Boolean));
+    const names = all.map((t) => t.metadata!.name!).filter(Boolean);
+    await reconcileAdminLoki(kube, names);
+    await reconcileMetricsRemoteWrite(kube, names);
   } catch (e) {
     log('global reconcile failed', { error: e instanceof Error ? e.message : String(e) });
   }
