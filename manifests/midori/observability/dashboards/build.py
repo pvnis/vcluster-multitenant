@@ -268,7 +268,57 @@ def admin():
     return b.json()
 
 
-for name, fn in [("tenant-overview", tenant_overview), ("tenant-serving", tenant_serving), ("admin-midori", admin)]:
+# ------------------------------------------------------------------- comms
+def tenant_comms():
+    # GPU collective-communication (NCCL) metrics from the OpenMosaic profiler
+    # (ADR-0003/0004), namespace-pinned by the tenant's prom-label-proxy. The
+    # `operation` label encodes collective + algorithm + protocol + channels
+    # (e.g. AllReduce_RING_LL_1Chnl); `nccl_profiler_rank_bytes` carries
+    # source_rank/dest_rank. Latency/size are OpenTelemetry histograms (le).
+    # Populated only while a workload runs with NCCL_PROFILER_PLUGIN=otel; set
+    # the time range to a run if a panel looks empty.
+    b = Board("tenant-comms", "GPU collective comms (NCCL)", ["midori", "tenant", "nccl"])
+    b.row("Overview")
+    b.add([(6, stat("Bytes moved (range)", 'sum(increase(nccl_profiler_collective_bytes[$__range]))', unit="decbytes",
+                    desc="Total bytes across all collectives in the selected range.")),
+           (6, stat("Collectives (range)", 'sum(increase(nccl_profiler_collective_count_count[$__range]))',
+                    desc="Number of collective operations observed.")),
+           (6, stat("Ranks", 'count(count by (rank) (nccl_profiler_collective_bytes))', desc="Distinct NCCL ranks reporting.")),
+           (6, stat("Communicators", 'count(count by (communicator) (nccl_profiler_collective_bytes))',
+                    desc="Distinct NCCL communicators."))], h=4)
+    b.row("Collective throughput & rate")
+    b.add([(12, ts("Bytes/s by operation", [('sum by (operation) (rate(nccl_profiler_collective_bytes[5m]))', "{{operation}}")],
+                   unit="Bps", desc="Algorithm+protocol are in the operation label (RING/LL/SIMPLE, channel count).")),
+           (12, ts("Collectives/s by operation", [('sum by (operation) (rate(nccl_profiler_collective_count_count[5m]))', "{{operation}}")],
+                   unit="ops"))])
+    b.row("Collective latency")
+    b.add([(12, ts("Collective time p50/p95", [
+               ('histogram_quantile(0.5, sum by (le, operation) (rate(nccl_profiler_collective_time_bucket[5m])))', "p50 {{operation}}"),
+               ('histogram_quantile(0.95, sum by (le, operation) (rate(nccl_profiler_collective_time_bucket[5m])))', "p95 {{operation}}")],
+               unit="s", desc="Per-collective duration (seconds). A rising p95 on a shared ConnectX VF is the comms-contention "
+                              "signal ADR-0001 flags (no per-tenant comms QoS yet).")),
+           (12, ts("Mean collective time by operation", [
+               ('sum by (operation) (rate(nccl_profiler_collective_time_sum[5m])) / sum by (operation) (rate(nccl_profiler_collective_time_count[5m]))',
+                "{{operation}}")], unit="s"))])
+    b.row("Per-rank-pair (imbalance / hotspots)")
+    b.add([(12, ts("Bytes/s by rank pair", [('sum by (source_rank, dest_rank) (rate(nccl_profiler_rank_bytes[5m]))', "{{source_rank}}->{{dest_rank}}")],
+                   unit="Bps", desc="Asymmetry flags a slow link or an imbalanced pipeline stage.")),
+           (12, ts("Rank-pair rate p95", [
+               ('histogram_quantile(0.95, sum by (le, source_rank, dest_rank) (rate(nccl_profiler_rank_rate_bucket[5m])))', "{{source_rank}}->{{dest_rank}}")],
+               unit="Bps"))])
+    b.row("Transfers (channel level)")
+    b.add([(8, ts("Transfer size p50/p95", [
+               ('histogram_quantile(0.5, sum by (le) (rate(nccl_profiler_transfer_size_bucket[5m])))', "p50"),
+               ('histogram_quantile(0.95, sum by (le) (rate(nccl_profiler_transfer_size_bucket[5m])))', "p95")], unit="decbytes")),
+           (8, ts("Transfer time p50/p95", [
+               ('histogram_quantile(0.5, sum by (le) (rate(nccl_profiler_transfer_time_bucket[5m])))', "p50"),
+               ('histogram_quantile(0.95, sum by (le) (rate(nccl_profiler_transfer_time_bucket[5m])))', "p95")], unit="s")),
+           (8, ts("Transfers per collective p95", [
+               ('histogram_quantile(0.95, sum by (le, operation) (rate(nccl_profiler_collective_num_transfers_bucket[5m])))', "{{operation}}")]))])
+    return b.json()
+
+
+for name, fn in [("tenant-overview", tenant_overview), ("tenant-serving", tenant_serving), ("tenant-comms", tenant_comms), ("admin-midori", admin)]:
     with open(os.path.join(HERE, name + ".json"), "w") as f:
         json.dump(fn(), f, indent=1)
     print("wrote", name + ".json")

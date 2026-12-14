@@ -277,7 +277,7 @@ export class Templates {
     return values;
   }
 
-  dashboard(name: 'overview' | 'serving'): Record<string, unknown> {
+  dashboard(name: 'overview' | 'serving' | 'comms'): Record<string, unknown> {
     return JSON.parse(this.raw(`dashboard-tenant-${name}.json`));
   }
 }

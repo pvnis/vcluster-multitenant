@@ -35,7 +35,7 @@ export function parseSpec(input: any): TenantSpec {
     controlPlane: { size: input?.controlPlane?.size === 'large' ? 'large' : 'small' },
     s3: { enabled: input?.s3?.enabled !== false },
     gateway: { expose: !!input?.gateway?.expose },
-    observability: { dashboards: ['overview', ...(input?.observability?.dashboards?.includes('serving') ? ['serving' as const] : [])] },
+    observability: { dashboards: ['overview', ...(input?.observability?.dashboards?.includes('serving') ? ['serving' as const] : []), ...(input?.observability?.dashboards?.includes('comms') ? ['comms' as const] : [])] },
     // Not in the form: kept from the live Tenant on edit (carryOver).
     modelProvider: { enabled: false },
     modelProviders: [],

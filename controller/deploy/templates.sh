@@ -24,4 +24,5 @@ kubectl create configmap tenant-templates -n tenant-system --dry-run=client -o y
   --from-file=vcluster-nv-tenant.yaml="$R/values/nv-tenant.yaml" \
   --from-file=vcluster-midori-tenant.yaml="$R/values/midori-tenant.yaml" \
   --from-file=dashboard-tenant-overview.json="$R/manifests/midori/observability/dashboards/tenant-overview.json" \
+  --from-file=dashboard-tenant-comms.json="$R/manifests/midori/observability/dashboards/tenant-comms.json" \
   --from-file=dashboard-tenant-serving.json="$R/manifests/midori/observability/dashboards/tenant-serving.json"
