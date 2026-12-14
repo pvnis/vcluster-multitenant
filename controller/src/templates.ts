@@ -134,7 +134,7 @@ export class Templates {
         Quota: quota,
         Network: network,
         Models: models,
-        Metrics: this.objects('tenant-prom-proxy.yaml', v),
+        Metrics: [...this.objects('tenant-prom-proxy.yaml', v), ...this.objects('tenant-mimir-proxy.yaml', v)],
         Teleport: s.access.teleport ? teleportHost : [],
       },
       absent: { Network: absent, Models: modelsAbsent, Teleport: s.access.teleport ? [] : teleportHost },
@@ -277,7 +277,7 @@ export class Templates {
     return values;
   }
 
-  dashboard(name: 'overview' | 'serving'): Record<string, unknown> {
+  dashboard(name: 'overview' | 'serving' | 'comms'): Record<string, unknown> {
     return JSON.parse(this.raw(`dashboard-tenant-${name}.json`));
   }
 }

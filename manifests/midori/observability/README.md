@@ -49,6 +49,27 @@ per-tenant steps below (8, 9) are what it does, not what an operator runs.
 `grafana-tenants.py` remains as the record; do not run it against
 Tenant-managed tenants.
 
+## Metrics are moving to storage isolation (Mimir)
+
+The table above describes metrics isolation as it has worked: a *filter*
+(`prom-proxy-<tenant>` pins `namespace="<tenant>"` against one shared,
+single-tenant Prometheus). We are migrating metrics to a storage *boundary* —
+**Grafana Mimir** (`mimir.yaml`), multi-tenant on `X-Scope-OrgID` exactly like
+Loki, so each tenant's series are physically separate rather than filtered.
+See [ADR-0004](../../../docs/gvisor-rdma/ADR-0004-multitenant-metrics-mimir.md).
+
+- **Write:** per-tenant OTLP collectors dual-write to Mimir with the tenant's
+  org header; the shared Prometheus fans out one `remote_write` per tenant
+  (`write_relabel` `namespace="<tenant>"` + `X-Scope-OrgID: <tenant>`).
+- **Read:** `mimir-proxy-<tenant>` (nginx) forwards to Mimir `/prometheus` and
+  sets `X-Scope-OrgID: <tenant>`, overwriting any inbound header — the
+  header-based, spoof-proof analog of prom-label-proxy. Each tenant org gets a
+  `Mimir` Grafana datasource beside its `Prometheus` one.
+- **Status:** additive dual-run. Pilot (`tenant-demo-research`) validated
+  2026-12-14; isolation proven (another org sees nothing; a spoofed header is
+  overridden). prom-label-proxy stays until a soak confirms parity, then
+  retires. The org id is always platform-set, never tenant-supplied.
+
 ## Bring-up, in order
 
 From `manifests/midori/observability/`, host kubeconfig:

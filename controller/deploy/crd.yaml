@@ -119,7 +119,7 @@ spec:
                   dashboards:
                     type: array
                     default: [overview]
-                    items: { type: string, enum: [overview, serving] }
+                    items: { type: string, enum: [overview, serving, comms] }
               # Offer this tenant's Phoenix Serving Gateway to other tenants
               # through a broker (manifests/midori/model-provider.yaml).
               modelProvider:

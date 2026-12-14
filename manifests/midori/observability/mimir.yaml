@@ -1,0 +1,159 @@
+# Mimir — multi-tenant metrics store (monolithic / -target=all).
+#
+# WHY: Prometheus is single-tenant; tenant isolation on it is done by
+# prom-label-proxy rewriting namespace="<tenant>" into every query (a READ-time
+# label filter against ONE shared TSDB). Mimir isolates tenants at STORAGE:
+# every write and query carries `X-Scope-OrgID: <tenant>`, and each org's series
+# live in physically separate blocks/index/directories. This mirrors the Loki
+# model the platform already runs for logs (X-Scope-OrgID per tenant).
+#
+# Trust anchor is unchanged: the org id is set by the PLATFORM-run per-tenant
+# OTLP collector (write) and by the per-tenant read proxy / Grafana datasource
+# (read) — the tenant never sets it and cannot forge it. A crafted PromQL query
+# cannot cross orgs because the data is physically separate, not label-filtered.
+#
+# STORAGE: filesystem backend on a local PVC on midori-eye-0 (observability),
+# same single-node durability posture as the existing Prometheus PVC. Tenancy
+# (X-Scope-OrgID) is unaffected by the backend choice.
+#
+# >>> HARDENING REQUEST (object storage for durability/scale) <<<
+# The platform has NO credential that can create a Mimir bucket cleanly:
+#   - s3-gateway is `rclone serve s3 --read-only`, exposing only
+#     models=rgw:midori/models; the per-tenant keys the console issues
+#     (controller/src/components/s3.ts) are gateway --auth-keys, NOT RGW creds,
+#     and cannot create buckets.
+#   - the only bucket-capable cred is the BROAD project key (s3-gateway Secret)
+#     against real RGW https://openstack-lab.phoenix.tyo:6780 — same key that
+#     writes s3://midori/registry + model weights; handing it to Mimir = that
+#     blast radius. Rejected.
+# ASK the Ceph/OpenStack (Kolla) admin for a DEDICATED, least-privilege RGW
+# user with its own key + a `mimir-blocks` bucket. Then switch this backend to:
+#   common.storage: { backend: s3, s3: { endpoint: openstack-lab.phoenix.tyo:6780,
+#     bucket_name: mimir-blocks, access_key_id/secret_access_key from a Secret,
+#     http: { insecure_skip_verify: true } } }   # KollaTestCA is untrusted
+# and allow observability egress to 10.30.0.222:6780. Config-only change; no
+# re-architecture. Until then, filesystem is the supported backend.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimir-config
+  namespace: observability
+data:
+  mimir.yaml: |
+    # multitenancy is ON (Mimir default): every request MUST carry X-Scope-OrgID.
+    multitenancy_enabled: true
+    server:
+      http_listen_port: 8080
+      grpc_listen_port: 9095
+      log_level: info
+      grpc_server_max_recv_msg_size: 104857600
+      grpc_server_max_send_msg_size: 104857600
+    # activity tracker defaults to ./metrics-activity.log (CWD, read-only for
+    # uid 10001) -> crashes; point it at the writable PVC.
+    activity_tracker:
+      filepath: /data/metrics-activity.log
+    common:
+      storage:
+        backend: filesystem
+        filesystem:
+          dir: /data/store            # blocks, ruler, alertmanager (by storage_prefix)
+    blocks_storage:
+      storage_prefix: blocks
+      tsdb:
+        dir: /data/tsdb               # local head/WAL
+        retention_period: 24h
+      bucket_store:
+        sync_dir: /data/tsdb-sync
+    ruler_storage:
+      storage_prefix: ruler
+    alertmanager_storage:
+      storage_prefix: alertmanager
+    # Single instance: in-memory rings, RF=1 (no memberlist needed).
+    ingester:
+      ring:
+        replication_factor: 1
+        kvstore: { store: inmemory }
+    distributor:
+      ring:
+        kvstore: { store: inmemory }
+    ruler:
+      rule_path: /data/ruler              # local working dir (default ./data-ruler is read-only)
+      ring:
+        kvstore: { store: inmemory }
+    alertmanager:
+      data_dir: /data/alertmanager        # default ./data-alertmanager is read-only
+    store_gateway:
+      sharding_ring:
+        replication_factor: 1
+        kvstore: { store: inmemory }
+    compactor:
+      data_dir: /data/compactor
+      sharding_ring:
+        kvstore: { store: inmemory }
+    # Per-tenant limits (lean node; comms metrics are low-cardinality).
+    limits:
+      ingestion_rate: 50000
+      ingestion_burst_size: 100000
+      max_global_series_per_user: 150000
+      max_label_names_per_series: 40
+      compactor_blocks_retention_period: 90d   # long-term per-tenant retention
+    usage_stats:
+      enabled: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir
+  namespace: observability
+  labels: { app: mimir, app.kubernetes.io/name: mimir }
+spec:
+  selector: { app: mimir, app.kubernetes.io/name: mimir }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }   # /api/v1/push (write) + /prometheus (read)
+    - { name: grpc, port: 9095, targetPort: 9095 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir
+  namespace: observability
+  labels: { app: mimir, app.kubernetes.io/name: mimir }
+spec:
+  serviceName: mimir
+  replicas: 1
+  selector:
+    matchLabels: { app: mimir, app.kubernetes.io/name: mimir }
+  template:
+    metadata:
+      labels: { app: mimir, app.kubernetes.io/name: mimir }
+    spec:
+      nodeSelector: { midori.role: observability }
+      tolerations:
+        - { key: midori.role, operator: Equal, value: observability, effect: NoSchedule }
+      securityContext: { fsGroup: 10001, runAsUser: 10001, runAsNonRoot: true }
+      containers:
+        - name: mimir
+          image: grafana/mimir:2.14.2
+          args:
+            - -config.file=/etc/mimir/mimir.yaml
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: grpc, containerPort: 9095 }
+          readinessProbe:
+            httpGet: { path: /ready, port: 8080 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { cpu: "1", memory: 1536Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/mimir }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: config
+          configMap: { name: mimir-config }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: 10Gi } }

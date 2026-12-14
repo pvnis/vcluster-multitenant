@@ -1,0 +1,65 @@
+# One Mimir read proxy per tenant: the tenant's Grafana org reaches Mimir
+# ONLY through this. nginx sets X-Scope-OrgID: <tenant> with proxy_set_header,
+# which REPLACES any client-supplied header, so no request can read another
+# org's series -- Mimir keeps each org's blocks physically separate, so this is
+# a storage boundary, not a query filter (contrast tenant-prom-proxy.yaml,
+# which rewrites PromQL against one shared Prometheus). The header-based analog
+# of prom-label-proxy. See docs/gvisor-rdma/ADR-0004-multitenant-metrics-mimir.md.
+#
+#   sed s/TENANT/tenant-nv-a/g tenant-mimir-proxy.yaml | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: mimir-proxy-TENANT, namespace: observability, labels: { app: mimir-proxy, tenant: TENANT } }
+data:
+  nginx.conf: |
+    worker_processes 1;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 1024; }
+    http {
+      access_log /dev/stdout;
+      client_body_temp_path /tmp/client_body;
+      proxy_temp_path /tmp/proxy;
+      server {
+        listen 8080;
+        location / {
+          proxy_set_header X-Scope-OrgID "TENANT";
+          proxy_pass http://mimir.observability.svc.cluster.local:8080/prometheus/;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mimir-proxy-TENANT, namespace: observability, labels: { app: mimir-proxy, tenant: TENANT } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: mimir-proxy, tenant: TENANT } }
+  template:
+    metadata: { labels: { app: mimir-proxy, tenant: TENANT } }
+    spec:
+      nodeSelector: { midori.role: observability }
+      tolerations: [{ key: midori.role, operator: Equal, value: observability, effect: NoSchedule }]
+      containers:
+      - name: proxy
+        image: nginxinc/nginx-unprivileged:1.27-alpine
+        ports: [{ name: http, containerPort: 8080 }]
+        resources:
+          requests: { cpu: 10m, memory: 16Mi }
+          limits: { memory: 64Mi }
+        securityContext: { runAsNonRoot: true, runAsUser: 101, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+        volumeMounts:
+        - { name: conf, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf }
+        - { name: tmp, mountPath: /tmp }
+        - { name: cache, mountPath: /var/cache/nginx }   # nginx creates *_temp dirs here at startup
+      volumes:
+      - { name: conf, configMap: { name: mimir-proxy-TENANT } }
+      - { name: tmp, emptyDir: {} }
+      - { name: cache, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mimir-proxy-TENANT, namespace: observability }
+spec:
+  selector: { app: mimir-proxy, tenant: TENANT }
+  ports: [{ port: 8080, targetPort: 8080 }]

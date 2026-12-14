@@ -38,7 +38,7 @@ export interface TenantSpec {
   controlPlane: { apiNodePort?: number; size: 'small' | 'large' };
   s3: { enabled: boolean };
   gateway: { expose: boolean };
-  observability: { dashboards: Array<'overview' | 'serving'> };
+  observability: { dashboards: Array<'overview' | 'serving' | 'comms'> };
   // This tenant's Phoenix Serving Gateway may be offered to other tenants,
   // through a broker (manifests/midori/model-provider.yaml).
   modelProvider: { enabled: boolean };
